@@ -236,9 +236,7 @@ def features_of(d: dict) -> str:
     return " · ".join(f) or "Classic circle"
 
 
-def pop_of(cfg: dict) -> str:
-    return next((k for k, (_, _, o) in POPULATIONS.items()
-                 if all(cfg["params"]["population"][f] == v for f, v in o.items())), "custom")
+pop_of = store.pop_of
 
 
 def preset_of(cfg: dict) -> str | None:
@@ -433,22 +431,22 @@ with tab_shock:
         lines.append(f"recovered **{abs(faster):.0f} weeks {'sooner' if faster >= 0 else 'later'}**"
                      if abs(faster) >= 1 else "recovered at about the same pace")
     verdict = " and ".join(lines) + f". The circle survived **{surv:.0%}** of simulated runs."
-    nv = metrics.net_value(summary, run_cohort, run_weeks).loc[run_design]
+    nv = store.score(summary, run_cfg).loc[run_design]
     good = bool(nv.safe) and nv.net_value_pm > 0
     (st.success if good else st.warning)(
         ("🌊 The wavebreak held. " if good else "⚠️ The wavebreak struggled. ") + verdict
-        + ("" if nv.safe else f" That's below the {metrics.SAFE_SURVIVAL:.0%} safety bar: try a bigger shared "
+        + ("" if nv.safe else f" That's below the {nv.bar:.0%} safety bar: try a bigger shared "
                               "reserve, a higher weekly payment, or a sponsor backstop."))
 
     n1, n2 = st.columns([1, 3], vertical_alignment="center")
     n1.metric("Net value per member / year", money(nv.net_value_pm) if nv.safe else "Not safe",
               help="The overall score. Payday fees avoided minus sponsor backstop money not recovered by the end, "
-                   f"per member per year. Only counted if the circle survives at least {metrics.SAFE_SURVIVAL:.0%} "
-                   "of runs.")
+                   f"per member per year. Only counted if the circle survives at least {nv.bar:.0%} of runs "
+                   "(90% for the target group, 85% for the stress test).")
     n2.markdown(f"**{md_money(nv.fees_avoided_pm)}** payday fees avoided − **{md_money(nv.sponsor_loss_pm)}** sponsor "
                 "backstop not recovered" + (f" = **{md_money(nv.net_value_pm)}** of value per member each year."
                                             if nv.safe else f", but the circle survives only {nv.survival:.0%} "
-                                                            f"of runs (bar: {metrics.SAFE_SURVIVAL:.0%})."))
+                                                            f"of runs (bar: {nv.bar:.0%})."))
     n2.caption("Backstop still on loan at the end is counted as lost, so this errs on the low side.")
 
     c1, c2, c3, c4 = st.columns(4)
@@ -522,7 +520,7 @@ def leaderboard(configs: dict, runs: pd.DataFrame) -> pd.DataFrame:
     for key, d in runs.groupby("config_key"):
         cfg, g = configs[key], d.groupby("structure")
         base_fee = g.payday_fees.mean().get("no_pool", np.nan)
-        nv = metrics.net_value(d, cfg["params"]["population"]["cohort_size"], cfg["params"]["weeks"])
+        nv = store.score(d, cfg)
         dz = design_of(cfg)
         for s, x in g:
             if s == "no_pool":
@@ -578,8 +576,8 @@ with tab_lead:
         n_total = len(runs[["config_key", "seed"]].drop_duplicates())
         st.markdown(f"**Best wavebreaks found so far:** {len(configs)} designs and {n_total:,} simulated circles "
                     "from everyone who has used Wave Lab. The score is **net value per member per year**: payday fees "
-                    f"avoided minus sponsor backstop not recovered, counted only if the circle survives at least "
-                    f"{metrics.SAFE_SURVIVAL:.0%} of runs. Designs below that bar are greyed out.")
+                    "avoided minus sponsor backstop not recovered, counted only if the circle survives at least 90% "
+                    "of runs (85% for the stress-test population). Designs below the bar are greyed out.")
         mode = st.radio("View", ["One condition", "Worst case across all conditions"], horizontal=True,
                         key="lb_mode", label_visibility="collapsed")
         if mode == "Worst case across all conditions":

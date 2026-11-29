@@ -1,7 +1,7 @@
 """Rerun the leaderboard's best designs with more runs so their numbers are steady enough for slides.
 
 Picks, from everything stored under the current model version:
-  - the top designs per population × wave by net value per member (metrics.net_value: safe designs only)
+  - the top designs per population × wave by net value per member (store.score: designs above the safety bar only)
   - the designs with the best worst-case net value across all population × wave cells (each cell rerun)
   - the three templates
 and tops each up to n_runs in the shared store.
@@ -15,7 +15,6 @@ import pandas as pd
 
 import store
 from experiments.fill_leaderboard import BASE, TEMPLATES, work
-from rosca import metrics
 from rosca.contracts import PRESETS
 
 
@@ -24,7 +23,7 @@ def scores() -> pd.DataFrame:
     rows = []
     for key, d in runs.groupby("config_key"):
         c = configs[key]
-        nv = metrics.net_value(d, c["params"]["population"]["cohort_size"], c["params"]["weeks"]).iloc[0]
+        nv = store.score(d, c).iloc[0]
         design = dict(c["params"]["pool"], cohort=c["params"]["population"]["cohort_size"],
                       structure=c["structures"][1])
         rows.append(dict(key=key, cfg=c, design=str(sorted(design.items())),

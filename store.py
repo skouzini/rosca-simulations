@@ -27,6 +27,25 @@ DDL = (f"CREATE TABLE IF NOT EXISTS {TABLE} (config_key VARCHAR, model_version V
        "seed_start INTEGER, n_runs INTEGER, summary BINARY, weekly BINARY)")
 
 
+# Minimum circle survival for a design to get a net value score, per population. Kept here, outside rosca/,
+# because changing a bar must not change model_version() and wipe the stored results.
+SAFETY_BAR = {"timing_mismatch": 0.90, "payday_calibrated": 0.85}
+
+
+def pop_of(cfg: dict) -> str:
+    return next((k for k, (_, _, o) in POPULATIONS.items()
+                 if all(cfg["params"]["population"][f] == v for f, v in o.items())), "custom")
+
+
+def score(summary: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """metrics.net_value with the population's safety bar applied; adds a `bar` column."""
+    nv = metrics.net_value(summary, cfg["params"]["population"]["cohort_size"], cfg["params"]["weeks"])
+    nv["bar"] = SAFETY_BAR.get(pop_of(cfg), metrics.SAFE_SURVIVAL)
+    nv["safe"] = nv.survival >= nv.bar
+    nv["net_value_pm"] = (nv.fees_avoided_pm - nv.sponsor_loss_pm).where(nv.safe)
+    return nv
+
+
 def config_json(v: dict, events: list) -> str:
     """Builder values (the app's w_* widget keys) + wave events -> the canonical config the store keys on.
     Settings of switched-off features are normalised so they never split one design into several keys."""

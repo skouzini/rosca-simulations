@@ -49,3 +49,20 @@ def test_failed_snowflake_marks_retry(monkeypatch):
     monkeypatch.setattr(st, "connection", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
     db = store.Store.open()
     assert db.backend == "local" and db.retry
+
+
+def test_score_uses_population_bar():
+    import json
+
+    from rosca.contracts import PRESETS
+    from store import config_json, score
+    v = dict(w_cohort=12, w_contrib=25, w_miss="demote", w_personal=False, w_beta=0.25, w_reserve=True, w_alpha=0.2,
+             w_cap=500, w_variable=False, w_floor=0.7, w_staking=False, w_stake=0.5, w_yld=0.04, w_potadv=False,
+             w_seedliq=0, w_weeks=52)
+    rows = ([dict(structure="no_pool", payday_fees=120.0, seed_drawn_end=0.0, survived=True)] * 20
+            + [dict(structure="wavebreak", payday_fees=60.0, seed_drawn_end=0.0, survived=i < 17) for i in range(20)])
+    df = pd.DataFrame(rows)  # 85% survival
+    target = score(df, json.loads(config_json(v | dict(w_pop="timing_mismatch"), PRESETS["Plant layoff"])))
+    stress = score(df, json.loads(config_json(v | dict(w_pop="payday_calibrated"), PRESETS["Plant layoff"])))
+    assert not target.loc["wavebreak", "safe"] and stress.loc["wavebreak", "safe"]
+    assert stress.loc["wavebreak", "net_value_pm"] == 5.0
