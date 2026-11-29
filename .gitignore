@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 .claude/worktrees/
+results/cache.sqlite
+.streamlit/secrets.toml

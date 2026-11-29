@@ -10,11 +10,12 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import store
 from rosca import engine, metrics, params as params_mod
 from rosca.contracts import PRESETS, SHOCK_KINDS, ShockEvent
 from rosca.params import POPULATIONS, STRUCTURE_LABELS, STRUCTURES, SimParams
 
-st.set_page_config(page_title="Savings circle shock lab", page_icon="🛟", layout="wide")
+st.set_page_config(page_title="Wave Lab · Wavebreak", page_icon="🌊", layout="wide")
 
 # Status quo is a neutral baseline; the three structures take validated categorical slots in fixed order.
 COLORS = {"no_pool": "#8a8984", "rigid": "#eb6834", "variable_payout": "#2a78d6", "reserve_staking": "#1baf7a"}
@@ -27,24 +28,49 @@ def rgba(hex_color: str, a: float) -> str:
     return f"rgba({int(h[0:2], 16)},{int(h[2:4], 16)},{int(h[4:6], 16)},{a})"
 
 
-@st.cache_data(show_spinner="Running Monte Carlo…")
-def simulate(params_json: str, structures: tuple, shocks: tuple, n_runs: int, seed: int):
-    """Cache key = serialized params + structures + shocks + seed. Returns (long weekly df, summary df)."""
-    d = json.loads(params_json)
-    p = SimParams(weeks=d["weeks"], **{k: getattr(params_mod, type(getattr(SimParams(), k)).__name__)(**v)
-                                       for k, v in d.items() if k != "weeks"})
-    events = [ShockEvent(*s) for s in shocks]
+VERSION = store.model_version()
+
+
+@st.cache_resource
+def get_store() -> store.Store:
+    return store.Store.open()
+
+
+def params_from(d: dict) -> SimParams:
+    return SimParams(weeks=d["weeks"], **{k: getattr(params_mod, type(getattr(SimParams(), k)).__name__)(**v)
+                                          for k, v in d.items() if k != "weeks"})
+
+
+def run_batch(p: SimParams, structures: list, events: list, n_runs: int, seed: int):
+    """Seeds [seed, seed + n_runs). Returns (long weekly df, summary df)."""
     n = p.population.cohort_size
-    results = engine.run_many(p, list(structures), events, n_runs, seed)
+    results = engine.run_many(p, structures, events, n_runs, seed)
     frames = []
     for r in results:
         w = r.weekly[["week", "members_in_payday_debt", "reserve", "active_members"]].copy()
-        w["health"] = metrics.health_index(r.weekly, p.pool, n).to_numpy()
+        w["health"] = metrics.health_index(r.weekly, p.pool, n).to_numpy().astype("float32")
         w["structure"], w["seed"] = r.structure, r.seed
         frames.append(w)
-    calm = engine.run_many(p, list(structures), [], n_runs, seed) if events else None
-    summary = metrics.summarize_many(results, p.pool, n, calm)
-    return pd.concat(frames, ignore_index=True), summary
+    calm = engine.run_many(p, structures, [], n_runs, seed) if events else None
+    return pd.concat(frames, ignore_index=True), metrics.summarize_many(results, p.pool, n, calm)
+
+
+@st.cache_data(show_spinner="Running Monte Carlo…", max_entries=20)
+def simulate(config_json: str, n_runs: int):
+    """Load every stored run for this config, running and saving only the seeds still missing."""
+    d, key, db = json.loads(config_json), store.config_key(config_json), get_store()
+    have = db.total_runs(key, VERSION)
+    if have < n_runs:
+        events = [ShockEvent(*s) for s in d["shocks"]]
+        long, summ = run_batch(params_from(d["params"]), d["structures"], events, n_runs - have, have)
+        db.add(key, VERSION, config_json, have, n_runs - have, summ, long)
+        everything.clear()
+    return db.load(key, VERSION)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def everything():
+    return get_store().everything(VERSION)
 
 
 def bands(long: pd.DataFrame, col: str) -> pd.DataFrame:
@@ -159,65 +185,148 @@ def money(x: float) -> str:
     return f"{sign}${abs(x):,.0f}" if abs(x) < 1e6 else f"{sign}${abs(x) / 1e6:,.2f}M"
 
 # ------------------------------------------------------------------ header
-st.title("Savings circle shock lab")
-st.markdown("Can a savings circle absorb a shock that would push members into **469% APR payday loans** (Utah average, 2025)? "
-            "Apply a shock and watch each structure recover — or fail.")
+st.title("Wave Lab")
+st.caption("by **Wavebreak** · savings circles that keep working families afloat")
+st.markdown("Send a wave (a layoff, an hours cut, a surprise bill) at a savings circle and see whether the "
+            "wavebreak keeps members out of **469% APR payday loans** (Utah average, 2025). "
+            "Watch each structure recover, or fail.")
+
+# ------------------------------------------------------------------ settings <-> widgets
+base = SimParams()
+DEFAULTS = dict(  # widget key: default. Keys let the randomizer and leaderboard set the sidebar.
+    w_pop=list(POPULATIONS)[0], w_structs=list(STRUCTURES), w_cohort=base.population.cohort_size,
+    w_contrib=int(base.pool.contribution_weekly), w_miss=base.pool.miss_policy, w_fund="pooled", w_beta=0.25,
+    w_alpha=base.pool.reserve_frac, w_cap=int(base.pool.draw_cap), w_potadv=False,
+    w_yld=base.pool.staking_yield_apr, w_stake=base.pool.stake_prob, w_seedliq=int(base.pool.seed_liquidity),
+    w_weeks=52, w_runs=50, preset="Perfect storm")
+SPACE = {  # design settings the randomizer explores: (low, high, step) or options
+    "w_cohort": (6, 30, 1), "w_contrib": (10, 150, 5), "w_miss": ["demote", "expel"], "w_beta": (0.0, 0.5, 0.05),
+    "w_alpha": (0.0, 0.5, 0.05), "w_cap": (250, 3000, 250), "w_potadv": [False, True], "w_yld": (0.0, 0.08, 0.005),
+    "w_stake": (0.0, 1.0, 0.05), "w_seedliq": (0, 5000, 250)}
+for k, v in DEFAULTS.items():
+    st.session_state.setdefault(k, v)
+
+
+def fund_of(beta: float, alpha: float) -> str:
+    return {(True, True): "both", (True, False): "personal", (False, True): "pooled"}.get((beta > 0, alpha > 0), "none")
+
+
+def design_of(cfg: dict) -> dict:
+    """Stored config -> sidebar widget values."""
+    pop, pool = cfg["params"]["population"], cfg["params"]["pool"]
+    d = dict(w_cohort=pop["cohort_size"], w_contrib=int(pool["contribution_weekly"]), w_miss=pool["miss_policy"],
+             w_beta=pool["personal_share_frac"], w_alpha=pool["reserve_frac"], w_cap=int(pool["draw_cap"]),
+             w_potadv=pool["pot_advance"], w_yld=pool["staking_yield_apr"], w_stake=pool["stake_prob"],
+             w_seedliq=int(pool["seed_liquidity"]))
+    return d | dict(w_fund=fund_of(d["w_beta"], d["w_alpha"]))
+
+
+def pop_of(cfg: dict) -> str:
+    return next((k for k, (_, _, o) in POPULATIONS.items()
+                 if all(cfg["params"]["population"][f] == v for f, v in o.items())), "custom")
+
+
+def preset_of(cfg: dict) -> str | None:
+    return next((k for k, ev in PRESETS.items() if [list(dataclasses.astuple(e)) for e in ev] == cfg["shocks"]), None)
+
+
+def vec(d: dict) -> np.ndarray:
+    """Design settings scaled to 0–1 so distances between designs are comparable."""
+    return np.array([float(d[k] == sp[1]) if isinstance(sp, list) else (d[k] - sp[0]) / (sp[1] - sp[0])
+                     for k, sp in SPACE.items()])
+
+
+def untried_design(tried: list[dict], rng: np.random.Generator, n_candidates: int = 500) -> dict:
+    """Random design farthest from every design already tried (max of the min distance)."""
+    def draw():
+        d = {}
+        for k, sp in SPACE.items():
+            if isinstance(sp, list):
+                d[k] = sp[rng.integers(len(sp))]
+            else:
+                lo, hi, step = sp
+                x = lo + step * rng.integers(0, round((hi - lo) / step) + 1)
+                d[k] = int(x) if isinstance(step, int) else round(float(x), 3)
+        return d
+    cands = [draw() for _ in range(n_candidates)]
+    if not tried:
+        best = cands[0]
+    else:
+        t = np.array([vec(d) for d in tried])
+        best = max(cands, key=lambda c: np.linalg.norm(t - vec(c), axis=1).min())
+    return best | dict(w_fund=fund_of(best["w_beta"], best["w_alpha"]))
+
+
+def apply(values: dict) -> None:
+    """Callback: set widgets before they render, then run."""
+    st.session_state.update(values)
+    st.session_state.autorun = True
+
+
+def randomize() -> None:
+    configs, _ = everything()
+    tried = [design_of(c) for c in configs.values() if pop_of(c) == st.session_state.w_pop]
+    apply(untried_design(tried, np.random.default_rng()))
+    st.session_state.randomized = len(tried)
+
 
 # ------------------------------------------------------------------ sidebar
-base = SimParams()
 with st.sidebar:
+    st.button("🎲 Try an untested design", on_click=randomize, width="stretch",
+              help="Picks random design settings as far as possible from every design anyone has already run "
+                   "for this population, then runs it.")
+    if "randomized" in st.session_state:
+        st.caption(f"Picked the design farthest from {st.session_state.pop('randomized')} already tried.")
     st.header("Scenario")
-    pop_key = st.selectbox("Worker population", list(POPULATIONS), format_func=lambda k: POPULATIONS[k][0])
+    pop_key = st.selectbox("Worker population", list(POPULATIONS), format_func=lambda k: POPULATIONS[k][0], key="w_pop")
     st.caption(POPULATIONS[pop_key][1])
-    structures = st.multiselect("Structures to compare", STRUCTURES, default=list(STRUCTURES),
-                                format_func=STRUCTURE_LABELS.get)
+    structures = st.multiselect("Structures to compare", STRUCTURES, format_func=STRUCTURE_LABELS.get, key="w_structs")
     with st.expander("Cohort", expanded=True):
-        cohort = st.slider("Members per circle", 6, 30, base.population.cohort_size)
-        contrib = st.slider("Weekly contribution ($)", 10, 150, int(base.pool.contribution_weekly), step=5)
-        miss = st.radio("When a member misses payments", ["demote", "expel"], horizontal=True,
-                        index=["demote", "expel"].index(base.pool.miss_policy),
+        cohort = st.slider("Members per circle", 6, 30, key="w_cohort")
+        contrib = st.slider("Weekly contribution ($)", 10, 150, step=5, key="w_contrib")
+        miss = st.radio("When a member misses payments", ["demote", "expel"], horizontal=True, key="w_miss",
                         help="demote: moved to the back of the payout order · expel: removed after repeated misses")
     with st.expander("Emergency fund", expanded=True):
-        fund = st.radio("Type", ["pooled", "personal", "both", "none"], horizontal=True,
+        fund = st.radio("Type", ["pooled", "personal", "both", "none"], horizontal=True, key="w_fund",
                         help="pooled: shared reserve any member can borrow from, repaid interest-free (B and C only) · "
                              "personal: each member's own savings, withdrawable any time (A, B and C)")
-        beta = st.slider("Personal share of each payment", 0.0, 0.5, 0.25, 0.05, format="%.2f") \
+        beta = st.slider("Personal share of each payment", 0.0, 0.5, step=0.05, format="%.2f", key="w_beta") \
             if fund in ("personal", "both") else 0.0
-        alpha = st.slider("Pooled share of each payment", 0.0, 0.5, base.pool.reserve_frac, 0.05, format="%.2f",
+        alpha = st.slider("Pooled share of each payment", 0.0, 0.5, step=0.05, format="%.2f", key="w_alpha",
                           help="Applied after the personal share. Structure A has no pooled reserve.") \
             if fund in ("pooled", "both") else 0.0
-        draw_cap = st.slider("Max pooled draw per member ($)", 250, 3000, int(base.pool.draw_cap), step=250,
+        draw_cap = st.slider("Max pooled draw per member ($)", 250, 3000, step=250, key="w_cap",
                              help="Biggest emergency loan a member can have outstanding from the pooled reserve") \
             if fund in ("pooled", "both") else base.pool.draw_cap
-        pot_adv = st.checkbox("Then advance from the payout pot (B, C)", value=False,
+        pot_adv = st.checkbox("Then advance from the payout pot (B, C)", key="w_potadv",
                               help="Last tier before payday loans: a member draws an advance on their own upcoming "
                                    "lump sum (deducted when they're paid), or borrows from the pot if already paid. "
                                    "Draw order: personal fund → pooled reserve → payout pot → payday loan.")
     with st.expander("Structure B/C"):
-        yld = st.slider("Staking yield (APR)", 0.0, 0.08, base.pool.staking_yield_apr, 0.005, format="%.3f")
-        stake_p = st.slider("Stake probability", 0.0, 1.0, base.pool.stake_prob, 0.05,
+        yld = st.slider("Staking yield (APR)", 0.0, 0.08, step=0.005, format="%.3f", key="w_yld")
+        stake_p = st.slider("Stake probability", 0.0, 1.0, step=0.05, key="w_stake",
                             help="Chance a member with no shortfall leaves their payout staked (C only)")
     with st.expander("Sponsor"):
-        seed_liq = st.number_input("Seed liquidity per circle ($)", 0, 20_000, int(base.pool.seed_liquidity), step=250,
+        seed_liq = st.number_input("Seed liquidity per circle ($)", 0, 20_000, step=250, key="w_seedliq",
                                    help="Credit-union backstop available to each circle")
     with st.expander("Simulation"):
-        weeks = st.select_slider("Horizon (weeks)", [52, 78, 104], value=52)
-        n_runs = st.slider("Monte Carlo runs", 10, 500, 50, step=10)
-        seed = st.number_input("Random seed", 0, 1_000_000, 0)
+        weeks = st.select_slider("Horizon (weeks)", [52, 78, 104], key="w_weeks")
+        n_runs = st.slider("Monte Carlo runs (at least)", 10, 500, step=10, key="w_runs",
+                           help="Every run anyone has stored for these exact settings is included, so you may see more.")
 
 params = dataclasses.replace(
     base, weeks=weeks,
     population=dataclasses.replace(base.population, cohort_size=cohort, **POPULATIONS[pop_key][2]),
-    pool=dataclasses.replace(base.pool, contribution_weekly=float(contrib), reserve_frac=alpha,
-                             personal_share_frac=beta, draw_cap=float(draw_cap), pot_advance=pot_adv,
-                             staking_yield_apr=yld, stake_prob=stake_p, seed_liquidity=float(seed_liq),
+    pool=dataclasses.replace(base.pool, contribution_weekly=float(contrib), reserve_frac=float(alpha),
+                             personal_share_frac=float(beta), draw_cap=float(draw_cap), pot_advance=pot_adv,
+                             staking_yield_apr=float(yld), stake_prob=float(stake_p), seed_liquidity=float(seed_liq),
                              miss_policy=miss))
 
 # ------------------------------------------------------------------ shock builder
-st.subheader("1 · Choose a shock")
+st.subheader("1 · Send a wave")
 left, right = st.columns([3, 2], gap="large")
 with left:
-    preset = st.selectbox("Start from a preset", list(PRESETS), index=list(PRESETS).index("Perfect storm"), key="preset")
+    preset = st.selectbox("Start from a preset", list(PRESETS), key="preset")
     preset_df = pd.DataFrame([dataclasses.asdict(e) for e in PRESETS[preset]], columns=SHOCK_COLS)
     edited = st.data_editor(
         preset_df, key=f"shocks_{preset}", num_rows="dynamic", width="stretch", hide_index=True,
@@ -236,28 +345,39 @@ with right:
     st.caption("Share hit = fraction of members affected. The same members and shocks hit every structure.")
 
 events = events_from_editor(edited, weeks)
-cfg = (json.dumps(dataclasses.asdict(params), sort_keys=True), tuple(structures),
-       tuple(tuple(dataclasses.astuple(e)) for e in events), int(n_runs), int(seed))
-if st.button("Run simulation", type="primary", key="run") or "cfg" not in st.session_state:
-    st.session_state.cfg = cfg
-elif st.session_state.cfg != cfg:
-    st.caption("Settings changed — press **Run simulation** to update the results.")
+config_json = json.dumps(dict(params=dataclasses.asdict(params), structures=[s for s in STRUCTURES if s in structures],
+                              shocks=[list(dataclasses.astuple(e)) for e in events]), sort_keys=True)
+db = get_store()
+b1, b2, b3 = st.columns([1, 1, 3], vertical_alignment="center")
+run_clicked = b1.button("Run simulation", type="primary", key="run")
+more_clicked = b2.button(f"Add {n_runs} more runs", key="more",
+                         help="Runs new random seeds for the current results and merges them in.")
+if run_clicked or st.session_state.pop("autorun", False) or "cfg" not in st.session_state:
+    st.session_state.cfg = config_json
+elif st.session_state.cfg != config_json:
+    b3.caption("Settings changed — press **Run simulation** to update the results.")
 
-run_cfg = st.session_state.cfg
-run_params_json, run_structs, run_shocks, run_n, run_seed = run_cfg
+run_cfg = json.loads(st.session_state.cfg)
+run_structs, run_weeks = run_cfg["structures"], run_cfg["params"]["weeks"]
+run_cohort = run_cfg["params"]["population"]["cohort_size"]
 if not run_structs:
     st.info("Select at least one structure in the sidebar.")
     st.stop()
-long, summary = simulate(*run_cfg)
-run_weeks = json.loads(run_params_json)["weeks"]
-run_cohort = json.loads(run_params_json)["population"]["cohort_size"]
-run_events = [ShockEvent(*s) for s in run_shocks]
-summary.attrs["cohort_size"] = run_cohort  # economics() placeholder reads this
+run_key = store.config_key(st.session_state.cfg)
+stored = db.total_runs(run_key, VERSION)
+target = max(n_runs, stored) + (n_runs if more_clicked else 0)
+long, summary = simulate(st.session_state.cfg, target)
+run_n = summary.seed.nunique()
+run_events = [ShockEvent(*s) for s in run_cfg["shocks"]]
+summary.attrs.update(cohort_size=run_cohort, weeks=run_weeks)  # economics() reads these
+where = "shared Snowflake store" if db.backend == "snowflake" else "local store (not shared)"
+b3.caption(f"**{run_n} runs** for these settings in the {where}.")
 structs = [s for s in STRUCTURES if s in run_structs]
 
 # ------------------------------------------------------------------ tabs
-st.subheader("2 · See what happens")
-tab_shock, tab_econ, tab_assump, tab_sens = st.tabs(["Shock & recovery", "Impact & economics", "Assumptions", "Sensitivity"])
+st.subheader("2 · Does the wavebreak hold?")
+tab_shock, tab_econ, tab_lead, tab_assump, tab_sens = st.tabs(
+    ["Shock & recovery", "Impact & economics", "Leaderboard", "Assumptions", "Sensitivity"])
 
 g = summary.groupby("structure")
 shock_start = min((e.start_week for e in run_events), default=None)
@@ -340,6 +460,79 @@ with tab_econ:
         st.plotly_chart(fig, width="stretch")
         with st.expander("Full table"):
             st.dataframe(econ.rename(index=STRUCTURE_LABELS).style.format("${:,.0f}"), width="stretch")
+
+LEAD_METRICS = {  # column: (label, higher_is_better)
+    "fees_avoided": ("Payday fees avoided vs status quo", True), "survival": ("Pool survival rate", True),
+    "recover_wks": ("Weeks for members to recover (median)", False), "self_cover": ("Shocks covered without payday", True)}
+
+
+def leaderboard(configs: dict, runs: pd.DataFrame) -> pd.DataFrame:
+    """One row per stored design × structure (no status quo), scored against that design's own status-quo runs."""
+    rows = []
+    for key, d in runs.groupby("config_key"):
+        cfg, g = configs[key], d.groupby("structure")
+        base_fee = g.payday_fees.mean().get("no_pool", np.nan)
+        dz = design_of(cfg)
+        for s, x in g:
+            if s == "no_pool":
+                continue
+            rows.append(dict(
+                key=key, population=pop_of(cfg), shock=preset_of(cfg) or f"Custom ({len(cfg['shocks'])} events)",
+                weeks=cfg["params"]["weeks"], structure=STRUCTURE_LABELS[s], runs=len(x),
+                fees_avoided=1 - x.payday_fees.mean() / base_fee if base_fee > 0 else np.nan,
+                survival=x.survived.mean(), recover_wks=x.member_mttr_weeks.median(),
+                self_cover=x.self_coverage_rate.mean(),
+                members=dz["w_cohort"], contribution=dz["w_contrib"], personal=dz["w_beta"], pooled=dz["w_alpha"],
+                draw_cap=dz["w_cap"], pot_advance=dz["w_potadv"], stake_prob=dz["w_stake"], seed=dz["w_seedliq"],
+                misses=dz["w_miss"]))
+    return pd.DataFrame(rows)
+
+
+def load_design(cfg: dict) -> None:
+    v = design_of(cfg) | dict(w_pop=pop_of(cfg), w_weeks=cfg["params"]["weeks"], w_structs=cfg["structures"])
+    if preset_of(cfg):
+        v["preset"] = preset_of(cfg)
+    apply(v)
+
+
+with tab_lead:
+    configs, runs = everything()
+    if runs.empty:
+        st.info("No stored results yet. Run a simulation or press 🎲 to start the leaderboard.")
+    else:
+        lb = leaderboard(configs, runs)
+        n_total = len(runs[["config_key", "seed"]].drop_duplicates())
+        st.markdown(f"**Best designs found so far.** {len(configs)} designs, {n_total:,} runs from everyone who "
+                    "has used this lab. Each design is scored against the status quo run on the same seeds.")
+        c1, c2, c3 = st.columns(3)
+        pops = [p for p in POPULATIONS if p in set(lb.population)] or sorted(set(lb.population))
+        f_pop = c1.selectbox("Population", pops, format_func=lambda k: POPULATIONS.get(k, (k,))[0], key="lb_pop")
+        f_shock = c2.selectbox("Shock", sorted(set(lb.shock[lb.population == f_pop])), key="lb_shock")
+        rank_by = c3.selectbox("Rank by", list(LEAD_METRICS), format_func=lambda k: LEAD_METRICS[k][0], key="lb_rank")
+        view = (lb[(lb.population == f_pop) & (lb.shock == f_shock)]
+                .sort_values(rank_by, ascending=not LEAD_METRICS[rank_by][1], na_position="last")
+                .reset_index(drop=True))
+        pick = st.dataframe(
+            view.drop(columns=["key", "population", "shock"]), hide_index=True, width="stretch",
+            on_select="rerun", selection_mode="single-row", key="lb_table",
+            column_config={
+                "fees_avoided": st.column_config.NumberColumn("Fees avoided", format="percent"),
+                "survival": st.column_config.NumberColumn("Survival", format="percent"),
+                "recover_wks": st.column_config.NumberColumn("Recover (wks)", format="%.0f"),
+                "self_cover": st.column_config.NumberColumn("Self-covered", format="percent"),
+                "personal": st.column_config.NumberColumn("Personal %", format="percent"),
+                "pooled": st.column_config.NumberColumn("Pooled %", format="percent"),
+                "contribution": st.column_config.NumberColumn("$/wk", format="$%d"),
+                "draw_cap": st.column_config.NumberColumn("Draw cap", format="$%d"),
+                "seed": st.column_config.NumberColumn("Seed $", format="$%d"),
+                "stake_prob": st.column_config.NumberColumn("Stake prob", format="percent")})
+        sel = pick.selection.rows
+        if sel:
+            row = view.iloc[sel[0]]
+            st.button(f"Load this design ({row.structure}) into the lab", on_click=load_design,
+                      args=(configs[row.key],), type="primary", key="lb_load")
+        else:
+            st.caption("Select a row to load that design into the sidebar and rerun it.")
 
 with tab_assump:
     st.markdown("Every parameter in use, with the source note from `rosca/params.py`. "

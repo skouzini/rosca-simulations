@@ -111,6 +111,12 @@ Gross weekly pay at the defaults is $17 × 32 = $544, or about $2,356/month. Tha
 
 Otherwise the payday-only baseline produces chronic borrowing that comes from the budget arithmetic, not from shocks. Pew (2012) does find that **69%** of first-time payday borrowers used the loan for **recurring expenses** and only **16%** for an unexpected emergency, so *some* structural shortfall is realistic.
 
+## Not modelled
+
+- **How contributions are collected.** Every member pays manually from their cash each week. Payroll
+  deduction would likely cut missed payments, but we have no reliable data to model by how much, so results
+  for miss rates and pool survival are conservative for employer-sponsored cohorts.
+
 ## Calibration targets
 
 The payday-only (`no_pool`) baseline should reproduce these. They are listed in priority order; Utah-specific targets come first.
