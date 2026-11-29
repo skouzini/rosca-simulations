@@ -53,6 +53,8 @@ def _unpack(b) -> pd.DataFrame:
 
 
 class Store:
+    retry = False
+
     def __init__(self, conn, backend: str):
         self.conn, self.backend = conn, backend
         if backend == "local":  # in Snowflake an admin creates the table; the app's role can only read and insert
@@ -78,6 +80,9 @@ class Store:
                 return cls(st.connection("snowflake", **kw).raw_connection, "snowflake")
             except Exception as e:  # bad credentials, network: fall back rather than crash the demo
                 print(f"store: Snowflake unavailable, using local SQLite ({e!r})")
+                fallback = cls.local()
+                fallback.retry = True  # caller should try Snowflake again instead of keeping this
+                return fallback
         return cls.local()
 
     def _exec(self, sql: str, args=()):

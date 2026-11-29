@@ -32,8 +32,15 @@ VERSION = store.model_version()
 
 
 @st.cache_resource
-def get_store() -> store.Store:
+def _open_store() -> store.Store:
     return store.Store.open()
+
+
+def get_store() -> store.Store:
+    db = _open_store()
+    if db.retry:  # Snowflake failed: use local for this run, try Snowflake again on the next one
+        _open_store.clear()
+    return db
 
 
 def params_from(d: dict) -> SimParams:

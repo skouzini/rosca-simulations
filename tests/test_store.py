@@ -38,3 +38,14 @@ def test_pem_to_der_round_trip():
 def test_tests_never_use_snowflake():
     import store
     assert store.Store.open().backend == "local"
+
+
+def test_failed_snowflake_marks_retry(monkeypatch):
+    import streamlit as st
+
+    import store
+    monkeypatch.delenv("ROSCA_CACHE_DB")
+    monkeypatch.setattr(st, "secrets", {"connections": {"snowflake": {"account": "x"}}})
+    monkeypatch.setattr(st, "connection", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    db = store.Store.open()
+    assert db.backend == "local" and db.retry
