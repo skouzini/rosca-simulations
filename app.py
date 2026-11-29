@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import store
+from experiments.fill_leaderboard import WAVES
 from rosca import engine, metrics, params as params_mod
 from rosca.contracts import PRESETS, SHOCK_KINDS, ShockEvent
 from rosca.params import POPULATIONS, STRUCTURE_LABELS, STRUCTURES, SimParams
@@ -539,6 +540,7 @@ def leaderboard(configs: dict, runs: pd.DataFrame) -> pd.DataFrame:
 
 def worst_case(lb: pd.DataFrame) -> pd.DataFrame:
     """One row per design tested in every condition on the board: its weakest condition decides the rank."""
+    lb = lb[lb.shock.isin(WAVES)]  # judge on the sweep's standard waves, so one ad-hoc wave doesn't empty the view
     cells = lb[["population", "shock"]].drop_duplicates().shape[0]
     g = lb.groupby("design")
     out = g.agg(features=("features", "first"), conditions=("key", "size"), worst_net=("net_value", "min"),
@@ -583,7 +585,7 @@ with tab_lead:
         if mode == "Worst case across all conditions":
             view = worst_case(lb).sort_values(["worst_net", "worst_survival"], ascending=False,
                                               na_position="last").reset_index(drop=True)
-            st.caption("Each design is scored by its **weakest** condition (both populations × every wave tested), "
+            st.caption("Each design is scored by its **weakest** condition (both populations × the " + " and ".join(WAVES) + " waves), "
                        "so the top row is the setup that holds up everywhere.")
             if view.empty:
                 st.info("No design has been tested in every condition yet.")
