@@ -101,7 +101,7 @@ def summarize_run(result: RunResult, pool: PoolParams, cohort_size: int, calm: R
     payday_loans, payday_borrowed, payday_fees, share_used_payday, weeks_in_debt_per_borrower,
     loans_per_borrower, cycle_completed, attrition, miss_rate, frozen_weeks, max_reserve_drawdown,
     avg_payout, self_coverage_rate, hardship_weeks, avg_pool_balance, seed_drawn_max, survived.
-    Added: mttr_censored (= not recovered; MTTR hit the horizon), payday_fees_per_member.
+    Added: seed_drawn_end (sponsor backstop still drawn at the horizon), mttr_censored (= not recovered; MTTR hit the horizon), payday_fees_per_member.
 
     MTTR is measured from the earliest user ShockEvent start. With no user shocks, mttr_weeks,
     recovered and mttr_censored are NaN so they drop out of averages. survived() is called without
@@ -135,7 +135,8 @@ def summarize_run(result: RunResult, pool: PoolParams, cohort_size: int, calm: R
         avg_payout=float(w.payouts[w.payouts > 0].mean()) if (w.payouts > 0).any() else 0.0,
         self_coverage_rate=float(w.shocks_self_covered.sum() / hit) if hit > 0 else np.nan,
         hardship_weeks=int(w.hardship_members.sum()), avg_pool_balance=float((w.reserve + w.pot).mean()),
-        seed_drawn_max=float(w.seed_drawn.max()), survived=survived(result),
+        seed_drawn_max=float(w.seed_drawn.max()), seed_drawn_end=float(w.seed_drawn.iloc[-1]),
+        survived=survived(result),
         mttr_censored=cens, payday_fees_per_member=fees / n,
         member_mttr_weeks=m_mttr, member_recovered=m_rec,
     )
@@ -186,6 +187,29 @@ def max_absorption(run_fn: Callable[[list[ShockEvent]], list[RunResult]], templa
         mid = (a + b) / 2
         a, b = (mid, b) if ok(mid) else (a, mid)
     return a
+
+
+SAFE_SURVIVAL = 0.9  # safety gate: a design only gets a net value if its circle survives this share of runs
+
+
+def net_value(summary: pd.DataFrame, cohort_size: int, weeks: int) -> pd.DataFrame:
+    """The overall score, per structure vs the payday-only runs on the same seeds, per member per year:
+
+    fees_avoided_pm  = no_pool mean payday fees − structure's mean payday fees
+    sponsor_loss_pm  = mean sponsor backstop still drawn at the horizon (counted as lost: conservative,
+                       some of it is still on loan to members)
+    net_value_pm     = fees_avoided_pm − sponsor_loss_pm, NaN when survival < SAFE_SURVIVAL (fails the gate)
+    All per member, annualized ×52/weeks. Rows for no_pool are dropped. NaN everywhere if no_pool is absent.
+    """
+    g = summary.groupby("structure")
+    k = WEEKS_PER_YEAR / weeks / max(cohort_size, 1)
+    fees = g.payday_fees.mean() * k
+    out = pd.DataFrame({"fees_avoided_pm": fees.get("no_pool", np.nan) - fees,
+                        "sponsor_loss_pm": g.seed_drawn_end.mean() * k,
+                        "survival": g.survived.mean().astype(float)})
+    out["safe"] = out.survival >= SAFE_SURVIVAL
+    out["net_value_pm"] = (out.fees_avoided_pm - out.sponsor_loss_pm).where(out.safe)
+    return out.drop(index="no_pool", errors="ignore")
 
 
 def economics(summary: pd.DataFrame, econ: EconParams, members: int, weeks: int | None = None) -> pd.DataFrame:

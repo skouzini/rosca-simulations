@@ -171,6 +171,10 @@ def events_from_editor(df: pd.DataFrame, weeks: int) -> list[ShockEvent]:
     return out
 
 
+def md_money(x: float) -> str:
+    return money(x).replace("$", "\\$")  # markdown reads a pair of $ as LaTeX
+
+
 def money(x: float) -> str:
     sign = "-" if x < 0 else ""  # leading "-" so st.metric deltas point the right way
     return f"{sign}${abs(x):,.0f}" if abs(x) < 1e6 else f"{sign}${abs(x) / 1e6:,.2f}M"
@@ -429,10 +433,23 @@ with tab_shock:
         lines.append(f"recovered **{abs(faster):.0f} weeks {'sooner' if faster >= 0 else 'later'}**"
                      if abs(faster) >= 1 else "recovered at about the same pace")
     verdict = " and ".join(lines) + f". The circle survived **{surv:.0%}** of simulated runs."
-    good = cut > 0.05 and surv >= 0.8
+    nv = metrics.net_value(summary, run_cohort, run_weeks).loc[run_design]
+    good = bool(nv.safe) and nv.net_value_pm > 0
     (st.success if good else st.warning)(
         ("🌊 The wavebreak held. " if good else "⚠️ The wavebreak struggled. ") + verdict
-        + ("" if surv >= 0.8 else " Try a bigger shared reserve, a sponsor backstop, or flexible payouts."))
+        + ("" if nv.safe else f" That's below the {metrics.SAFE_SURVIVAL:.0%} safety bar: try a bigger shared "
+                              "reserve, a higher weekly payment, or a sponsor backstop."))
+
+    n1, n2 = st.columns([1, 3], vertical_alignment="center")
+    n1.metric("Net value per member / year", money(nv.net_value_pm) if nv.safe else "Not safe",
+              help="The overall score. Payday fees avoided minus sponsor backstop money not recovered by the end, "
+                   f"per member per year. Only counted if the circle survives at least {metrics.SAFE_SURVIVAL:.0%} "
+                   "of runs.")
+    n2.markdown(f"**{md_money(nv.fees_avoided_pm)}** payday fees avoided − **{md_money(nv.sponsor_loss_pm)}** sponsor "
+                "backstop not recovered" + (f" = **{md_money(nv.net_value_pm)}** of value per member each year."
+                                            if nv.safe else f", but the circle survives only {nv.survival:.0%} "
+                                                            f"of runs (bar: {metrics.SAFE_SURVIVAL:.0%})."))
+    n2.caption("Backstop still on loan at the end is counted as lost, so this errs on the low side.")
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Payday fees per member", money(fee_d), delta=f"{money(fee_d - fee_b)} vs payday only",
@@ -494,28 +511,45 @@ with tab_econ:
     st.plotly_chart(fig, width="stretch")
 
 LEAD_METRICS = {  # column: (label, higher_is_better)
-    "fees_avoided": ("Payday fees avoided", True), "survival": ("Circle survival", True),
-    "recover_wks": ("Weeks to get back on their feet", False), "self_cover": ("Emergencies covered", True)}
+    "net_value": ("Net value per member / yr", True), "fees_avoided": ("Payday fees avoided", True),
+    "survival": ("Circle survival", True), "recover_wks": ("Weeks to get back on their feet", False),
+    "self_cover": ("Emergencies covered", True)}
 
 
 def leaderboard(configs: dict, runs: pd.DataFrame) -> pd.DataFrame:
-    """One row per stored design, scored against the payday-only runs on the same seeds."""
+    """One row per stored design × condition, scored against the payday-only runs on the same seeds."""
     rows = []
     for key, d in runs.groupby("config_key"):
         cfg, g = configs[key], d.groupby("structure")
         base_fee = g.payday_fees.mean().get("no_pool", np.nan)
+        nv = metrics.net_value(d, cfg["params"]["population"]["cohort_size"], cfg["params"]["weeks"])
         dz = design_of(cfg)
         for s, x in g:
             if s == "no_pool":
                 continue
             rows.append(dict(
-                key=key, population=pop_of(cfg), shock=preset_of(cfg) or f"Custom ({len(cfg['shocks'])} events)",
-                features=features_of(dz), runs=len(x),
+                key=key, design=json.dumps(dz | dict(weeks=cfg["params"]["weeks"]), sort_keys=True),
+                population=pop_of(cfg), shock=preset_of(cfg) or f"Custom ({len(cfg['shocks'])} events)",
+                features=features_of(dz), safe=bool(nv.loc[s, "safe"]), net_value=nv.loc[s, "net_value_pm"],
+                fees_saved=nv.loc[s, "fees_avoided_pm"], sponsor_loss=nv.loc[s, "sponsor_loss_pm"],
                 fees_avoided=1 - x.payday_fees.mean() / base_fee if base_fee > 0 else np.nan,
                 survival=x.survived.mean(), recover_wks=x.member_mttr_weeks.median(),
-                self_cover=x.self_coverage_rate.mean(), members=dz["w_cohort"], contribution=dz["w_contrib"],
-                backstop=dz["w_seedliq"], weeks=cfg["params"]["weeks"]))
+                self_cover=x.self_coverage_rate.mean(), runs=len(x), members=dz["w_cohort"],
+                contribution=dz["w_contrib"], backstop=dz["w_seedliq"], weeks=cfg["params"]["weeks"]))
     return pd.DataFrame(rows)
+
+
+def worst_case(lb: pd.DataFrame) -> pd.DataFrame:
+    """One row per design tested in every condition on the board: its weakest condition decides the rank."""
+    cells = lb[["population", "shock"]].drop_duplicates().shape[0]
+    g = lb.groupby("design")
+    out = g.agg(features=("features", "first"), conditions=("key", "size"), worst_net=("net_value", "min"),
+                avg_net=("net_value", "mean"), worst_survival=("survival", "min"), all_safe=("safe", "all"),
+                members=("members", "first"), contribution=("contribution", "first"),
+                backstop=("backstop", "first"), key=("key", "first"))
+    out = out[out.conditions == cells]
+    out.loc[~out.all_safe, ["worst_net", "avg_net"]] = np.nan  # fails the safety bar somewhere: no score
+    return out.reset_index(drop=True)
 
 
 def load_design(cfg: dict) -> None:
@@ -525,6 +559,16 @@ def load_design(cfg: dict) -> None:
     apply(v)
 
 
+def grey_unsafe(df: pd.DataFrame, safe: pd.Series):
+    return df.style.apply(lambda r: ["color: #9aa0a6" if not safe[r.name] else ""] * len(r), axis=1)
+
+
+MONEY_COL = lambda label: st.column_config.NumberColumn(label, format="$%.0f")  # noqa: E731
+COMMON_COLS = {
+    "features": st.column_config.TextColumn("Features", width="large"),
+    "members": st.column_config.NumberColumn("Members"), "contribution": st.column_config.NumberColumn("$/wk", format="$%d"),
+    "backstop": st.column_config.NumberColumn("Backstop", format="$%d")}
+
 with tab_lead:
     configs, runs = everything()
     if runs.empty:
@@ -533,30 +577,48 @@ with tab_lead:
         lb = leaderboard(configs, runs)
         n_total = len(runs[["config_key", "seed"]].drop_duplicates())
         st.markdown(f"**Best wavebreaks found so far:** {len(configs)} designs and {n_total:,} simulated circles "
-                    "from everyone who has used Wave Lab. Each is scored against payday loans alone, with the same luck.")
-        c1, c2, c3 = st.columns(3)
-        pops = [p for p in POPULATIONS if p in set(lb.population)] or sorted(set(lb.population))
-        f_pop = c1.selectbox("Who joins", pops, format_func=lambda k: POPULATIONS.get(k, (k,))[0], key="lb_pop")
-        f_shock = c2.selectbox("Wave", sorted(set(lb.shock[lb.population == f_pop])), key="lb_shock")
-        rank_by = c3.selectbox("Rank by", list(LEAD_METRICS), format_func=lambda k: LEAD_METRICS[k][0], key="lb_rank")
-        view = (lb[(lb.population == f_pop) & (lb.shock == f_shock)]
-                .sort_values(rank_by, ascending=not LEAD_METRICS[rank_by][1], na_position="last")
-                .reset_index(drop=True))
-        pick = st.dataframe(
-            view.drop(columns=["key", "population", "shock"]), hide_index=True, width="stretch",
-            on_select="rerun", selection_mode="single-row", key="lb_table",
-            column_config={
-                "features": st.column_config.TextColumn("Features", width="large"),
-                "runs": st.column_config.NumberColumn("Runs"),
-                "fees_avoided": st.column_config.NumberColumn("Fees avoided", format="percent"),
-                "survival": st.column_config.NumberColumn("Survival", format="percent"),
-                "recover_wks": st.column_config.NumberColumn("Recover (wks)", format="%.0f"),
-                "self_cover": st.column_config.NumberColumn("Covered", format="percent"),
-                "members": st.column_config.NumberColumn("Members"),
-                "contribution": st.column_config.NumberColumn("$/wk", format="$%d"),
-                "backstop": st.column_config.NumberColumn("Backstop", format="$%d"),
-                "weeks": st.column_config.NumberColumn("Weeks")})
-        sel = pick.selection.rows
+                    "from everyone who has used Wave Lab. The score is **net value per member per year**: payday fees "
+                    f"avoided minus sponsor backstop not recovered, counted only if the circle survives at least "
+                    f"{metrics.SAFE_SURVIVAL:.0%} of runs. Designs below that bar are greyed out.")
+        mode = st.radio("View", ["One condition", "Worst case across all conditions"], horizontal=True,
+                        key="lb_mode", label_visibility="collapsed")
+        if mode == "Worst case across all conditions":
+            view = worst_case(lb).sort_values(["worst_net", "worst_survival"], ascending=False,
+                                              na_position="last").reset_index(drop=True)
+            st.caption("Each design is scored by its **weakest** condition (both populations × every wave tested), "
+                       "so the top row is the setup that holds up everywhere.")
+            if view.empty:
+                st.info("No design has been tested in every condition yet.")
+                pick = None
+            else:
+                pick = st.dataframe(
+                    grey_unsafe(view.drop(columns=["key", "all_safe", "conditions"]), view.all_safe),
+                    hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row", key="lb_worst",
+                    column_config=COMMON_COLS | {
+                        "worst_net": MONEY_COL("Net value, worst"), "avg_net": MONEY_COL("Net value, average"),
+                        "worst_survival": st.column_config.NumberColumn("Survival, worst", format="percent")})
+        else:
+            c1, c2, c3 = st.columns(3)
+            pops = [p for p in POPULATIONS if p in set(lb.population)] or sorted(set(lb.population))
+            f_pop = c1.selectbox("Who joins", pops, format_func=lambda k: POPULATIONS.get(k, (k,))[0], key="lb_pop")
+            f_shock = c2.selectbox("Wave", sorted(set(lb.shock[lb.population == f_pop])), key="lb_shock")
+            rank_by = c3.selectbox("Rank by", list(LEAD_METRICS), format_func=lambda k: LEAD_METRICS[k][0],
+                                   key="lb_rank")
+            view = (lb[(lb.population == f_pop) & (lb.shock == f_shock)]
+                    .sort_values(rank_by, ascending=not LEAD_METRICS[rank_by][1], na_position="last")
+                    .reset_index(drop=True))
+            pick = st.dataframe(
+                grey_unsafe(view.drop(columns=["key", "design", "population", "shock", "safe", "weeks"]), view.safe),
+                hide_index=True, width="stretch", on_select="rerun", selection_mode="single-row", key="lb_table",
+                column_config=COMMON_COLS | {
+                    "net_value": MONEY_COL("Net value / member / yr"), "fees_saved": MONEY_COL("Fees saved"),
+                    "sponsor_loss": MONEY_COL("Backstop lost"),
+                    "fees_avoided": st.column_config.NumberColumn("Fees avoided", format="percent"),
+                    "survival": st.column_config.NumberColumn("Survival", format="percent"),
+                    "recover_wks": st.column_config.NumberColumn("Recover (wks)", format="%.0f"),
+                    "self_cover": st.column_config.NumberColumn("Covered", format="percent"),
+                    "runs": st.column_config.NumberColumn("Runs")})
+        sel = pick.selection.rows if pick is not None else []
         if sel:
             row = view.iloc[sel[0]]
             st.button("Load this wavebreak into the builder", on_click=load_design, args=(configs[row.key],),

@@ -1,8 +1,8 @@
 """Rerun the leaderboard's best designs with more runs so their numbers are steady enough for slides.
 
 Picks, from everything stored under the current model version:
-  - the top designs per population × wave by payday fees avoided, among those surviving ≥ 90% of runs
-  - the designs with the best worst-case fee cut across all population × wave cells (each cell rerun)
+  - the top designs per population × wave by net value per member (metrics.net_value: safe designs only)
+  - the designs with the best worst-case net value across all population × wave cells (each cell rerun)
   - the three templates
 and tops each up to n_runs in the shared store.
 
@@ -15,6 +15,7 @@ import pandas as pd
 
 import store
 from experiments.fill_leaderboard import BASE, TEMPLATES, work
+from rosca import metrics
 from rosca.contracts import PRESETS
 
 
@@ -23,22 +24,22 @@ def scores() -> pd.DataFrame:
     rows = []
     for key, d in runs.groupby("config_key"):
         c = configs[key]
-        x, b = d[d.structure == c["structures"][1]], d[d.structure == "no_pool"]
+        nv = metrics.net_value(d, c["params"]["population"]["cohort_size"], c["params"]["weeks"]).iloc[0]
         design = dict(c["params"]["pool"], cohort=c["params"]["population"]["cohort_size"],
                       structure=c["structures"][1])
         rows.append(dict(key=key, cfg=c, design=str(sorted(design.items())),
                          cell=(c["params"]["population"]["budget_mode"], str(c["shocks"])),
-                         fees_avoided=1 - x.payday_fees.mean() / b.payday_fees.mean(), survival=x.survived.mean()))
+                         net=nv.net_value_pm, survival=nv.survival))
     return pd.DataFrame(rows)
 
 
 def pick(df: pd.DataFrame, top: int) -> set[str]:
     keys = set()
     for _, d in df.groupby("cell"):
-        keys |= set(d[d.survival >= 0.9].nlargest(top, "fees_avoided").key)
+        keys |= set(d.dropna(subset=["net"]).nlargest(top, "net").key)
     cells = df.cell.nunique()
-    w = df.groupby("design").agg(n=("cell", "nunique"), worst=("fees_avoided", "min"), surv=("survival", "min"))
-    robust = w[(w.n == cells) & (w.surv >= 0.85)].nlargest(top, "worst").index
+    w = df.groupby("design").agg(n=("cell", "nunique"), worst=("net", "min"), unsafe=("net", lambda v: v.isna().any()))
+    robust = w[(w.n == cells) & ~w.unsafe].nlargest(top, "worst").index
     keys |= set(df[df.design.isin(robust)].key)
     return keys
 

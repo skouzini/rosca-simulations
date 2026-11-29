@@ -11,7 +11,7 @@ from rosca.params import EconParams, PoolParams, SimParams
 KEYS = ("structure seed mttr_weeks recovered payday_loans payday_borrowed payday_fees share_used_payday "
         "weeks_in_debt_per_borrower loans_per_borrower cycle_completed attrition miss_rate frozen_weeks "
         "max_reserve_drawdown avg_payout self_coverage_rate hardship_weeks avg_pool_balance seed_drawn_max "
-        "survived mttr_censored payday_fees_per_member member_mttr_weeks member_recovered").split()
+        "seed_drawn_end survived mttr_censored payday_fees_per_member member_mttr_weeks member_recovered").split()
 
 
 def h(*vals):
@@ -172,3 +172,16 @@ def test_recovery_against_counterfactual_baseline():
     calm = h(.2, .4, .6, .8, .9, 1, 1, 1, 1, 1)
     shocked = h(.2, .4, .3, .4, .6, .99, 1, 1, 1, 1)
     assert metrics.recovery_time(shocked, 2, baseline=calm) == (3.0, True)
+
+
+def test_net_value_gate_and_dollars():
+    rows = ([dict(structure="no_pool", payday_fees=120.0, seed_drawn_end=0.0, survived=True)] * 4
+            + [dict(structure="wavebreak", payday_fees=60.0, seed_drawn_end=24.0, survived=True)] * 4
+            + [dict(structure="rigid", payday_fees=0.0, seed_drawn_end=0.0, survived=s) for s in (True, False, False, False)])
+    nv = metrics.net_value(pd.DataFrame(rows), cohort_size=12, weeks=52)
+    assert "no_pool" not in nv.index
+    w = nv.loc["wavebreak"]
+    assert w.fees_avoided_pm == 5.0 and w.sponsor_loss_pm == 2.0 and w.net_value_pm == 3.0 and w.safe
+    r = nv.loc["rigid"]
+    assert not r.safe and np.isnan(r.net_value_pm) and r.fees_avoided_pm == 10.0
+    assert metrics.net_value(pd.DataFrame(rows), 12, 104).loc["wavebreak", "net_value_pm"] == 1.5  # annualized

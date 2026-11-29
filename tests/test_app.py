@@ -46,3 +46,9 @@ def test_hidden_sliders_keep_their_values():
     at.toggle(key="w_staking").set_value(False).run()
     at.toggle(key="w_staking").set_value(True).run()
     assert at.slider(key="w_stake").value == 0.5 and at.slider(key="w_yld").value == 0.04
+
+
+def test_leaderboard_worst_case_view():
+    at = AppTest.from_file(APP, default_timeout=180).run()
+    at.radio(key="lb_mode").set_value("Worst case across all conditions").run()
+    assert not at.exception
