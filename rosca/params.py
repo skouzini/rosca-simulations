@@ -64,13 +64,14 @@ POPULATIONS = {  # name: (label, description, PopulationParams overrides)
 }
 
 
-StructureName = Literal["no_pool", "rigid", "variable_payout", "reserve_staking"]
+StructureName = Literal["no_pool", "rigid", "variable_payout", "reserve_staking", "wavebreak"]
 STRUCTURES: tuple[str, ...] = ("no_pool", "rigid", "variable_payout", "reserve_staking")
 STRUCTURE_LABELS = {
     "no_pool": "Payday only (status quo)",
     "rigid": "A. Rigid ROSCA",
     "variable_payout": "B. Variable payout",
     "reserve_staking": "C. Reserve + staking",
+    "wavebreak": "Your wavebreak",
 }
 
 

@@ -1,4 +1,4 @@
-"""Interactive shock dashboard: apply a shock to a savings circle and watch each structure recover."""
+"""Wave Lab: build a savings-circle design (a wavebreak), send a wave at it, compare with payday loans alone."""
 import dataclasses
 import inspect
 import json
@@ -19,6 +19,9 @@ st.set_page_config(page_title="Wave Lab · Wavebreak", page_icon="🌊", layout=
 
 # Status quo is a neutral baseline; the three structures take validated categorical slots in fixed order.
 COLORS = {"no_pool": "#8a8984", "rigid": "#eb6834", "variable_payout": "#2a78d6", "reserve_staking": "#1baf7a"}
+# Results compare one design against payday-only: neutral grey baseline vs the brand teal.
+NAMES = {"no_pool": "Payday loans only", "rigid": "Your wavebreak", "wavebreak": "Your wavebreak"}
+TONES = {"no_pool": "#8a8984", "rigid": "#1a7f64", "wavebreak": "#1a7f64"}
 SHOCK_COLS = ["kind", "start_week", "duration_weeks", "share_hit", "magnitude", "label"]
 MEMBER_STEPS = [100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
 
@@ -102,11 +105,11 @@ def fan_chart(long, col, title, structures, events, weeks, recovery, yfmt=None):
         d = b[b.structure == s]
         if d.empty:
             continue
-        c = COLORS[s]
+        c = TONES[s]
         fig.add_trace(go.Scatter(x=np.r_[d.week, d.week[::-1]], y=np.r_[d.p90, d.p10[::-1]], fill="toself",
                                  fillcolor=rgba(c, 0.15), line=dict(width=0), hoverinfo="skip",
                                  legendgroup=s, showlegend=False))
-        fig.add_trace(go.Scatter(x=d.week, y=d.p50, name=STRUCTURE_LABELS[s], legendgroup=s,
+        fig.add_trace(go.Scatter(x=d.week, y=d.p50, name=NAMES[s], legendgroup=s,
                                  line=dict(color=c, width=2),
                                  customdata=np.c_[d.p10, d.p90],
                                  hovertemplate="%{y:.2f} (p10 %{customdata[0]:.2f} – p90 %{customdata[1]:.2f})"))
@@ -128,14 +131,14 @@ def replay_chart(long, structures, events, weeks):
     step = max(1, weeks // 52)  # keep ≤ ~52 frames
 
     def traces(k):
-        return [go.Scatter(x=paths[s].week[: k + 1], y=paths[s].p50[: k + 1], name=STRUCTURE_LABELS[s],
-                           line=dict(color=COLORS[s], width=2.5)) for s in structures]
+        return [go.Scatter(x=paths[s].week[: k + 1], y=paths[s].p50[: k + 1], name=NAMES[s],
+                           line=dict(color=TONES[s], width=2.5)) for s in structures]
 
     ks = list(range(0, weeks, step)) + ([weeks - 1] if (weeks - 1) % step else [])
     fig = go.Figure(data=traces(weeks - 1), frames=[go.Frame(data=traces(k), name=str(k)) for k in ks])
     shade_shocks(fig, events, weeks)
     fig.update_layout(
-        title=dict(text="Replay: median health index, week by week", font_size=15), height=380,
+        title=dict(text="Replay: typical financial health, week by week", font_size=15), height=380,
         template="plotly_white", margin=dict(l=10, r=10, t=50, b=10),
         xaxis=dict(range=[0, weeks - 1], title="Week"), yaxis=dict(range=[0, 1.02], title="Health (0–1)"),
         legend=dict(orientation="h", y=1.12, font_size=11),
@@ -192,40 +195,60 @@ def money(x: float) -> str:
     return f"{sign}${abs(x):,.0f}" if abs(x) < 1e6 else f"{sign}${abs(x) / 1e6:,.2f}M"
 
 # ------------------------------------------------------------------ header
-st.title("Wave Lab")
-st.caption("by **Wavebreak** · savings circles that keep working families afloat")
-st.markdown("Send a wave (a layoff, an hours cut, a surprise bill) at a savings circle and see whether the "
-            "wavebreak keeps members out of **469% APR payday loans** (Utah average, 2025). "
-            "Watch each structure recover, or fail.")
+st.title("🌊 Wave Lab")
+st.markdown("**by Wavebreak.** Build a savings circle, send a wave at it (a layoff, an hours cut, a surprise "
+            "bill), and see whether your wavebreak keeps members out of **469% APR payday loans** "
+            "(Utah average, 2025).")
+st.caption("① Build your wavebreak in the sidebar  ·  ② pick a wave below  ·  ③ press **Run** and compare it "
+           "with payday loans alone.")
 
 # ------------------------------------------------------------------ settings <-> widgets
 base = SimParams()
-DEFAULTS = dict(  # widget key: default. Keys let the randomizer and leaderboard set the sidebar.
-    w_pop=list(POPULATIONS)[0], w_structs=list(STRUCTURES), w_cohort=base.population.cohort_size,
-    w_contrib=int(base.pool.contribution_weekly), w_miss=base.pool.miss_policy, w_fund="pooled", w_beta=0.25,
-    w_alpha=base.pool.reserve_frac, w_cap=int(base.pool.draw_cap), w_potadv=False,
-    w_yld=base.pool.staking_yield_apr, w_stake=base.pool.stake_prob, w_seedliq=int(base.pool.seed_liquidity),
-    w_weeks=52, w_runs=50, preset="Perfect storm")
+DEFAULTS = dict(  # widget key: default. Keys let templates, the randomizer and the leaderboard set the sidebar.
+    w_pop=list(POPULATIONS)[0], w_cohort=base.population.cohort_size, w_contrib=int(base.pool.contribution_weekly),
+    w_miss=base.pool.miss_policy, w_personal=False, w_beta=0.25, w_reserve=True, w_alpha=base.pool.reserve_frac,
+    w_cap=int(base.pool.draw_cap), w_variable=True, w_floor=base.pool.payout_floor, w_staking=False,
+    w_stake=base.pool.stake_prob, w_yld=base.pool.staking_yield_apr, w_potadv=False,
+    w_seedliq=int(base.pool.seed_liquidity), w_weeks=52, w_runs=50, preset="Plant layoff")
+TEMPLATES = {  # label: (what it is, switches it sets)
+    "Classic circle": ("The traditional savings circle: fixed payments, fixed payouts, no shared reserve.",
+                dict(w_reserve=False, w_variable=False, w_staking=False, w_potadv=False)),
+    "Flexible payouts": ("A shared reserve for emergencies; payouts shrink a little when the reserve runs low.",
+                 dict(w_reserve=True, w_variable=True, w_staking=False, w_potadv=False)),
+    "Staking reserve": ("A shared reserve, and members can leave their payout in the pool to earn interest.",
+                dict(w_reserve=True, w_variable=False, w_staking=True, w_potadv=False)),
+}
 SPACE = {  # design settings the randomizer explores: (low, high, step) or options
-    "w_cohort": (6, 30, 1), "w_contrib": (10, 150, 5), "w_miss": ["demote", "expel"], "w_beta": (0.0, 0.5, 0.05),
-    "w_alpha": (0.0, 0.5, 0.05), "w_cap": (250, 3000, 250), "w_potadv": [False, True], "w_yld": (0.0, 0.08, 0.005),
-    "w_stake": (0.0, 1.0, 0.05), "w_seedliq": (0, 5000, 250)}
-for k, v in DEFAULTS.items():
-    st.session_state.setdefault(k, v)
-
-
-def fund_of(beta: float, alpha: float) -> str:
-    return {(True, True): "both", (True, False): "personal", (False, True): "pooled"}.get((beta > 0, alpha > 0), "none")
+    "w_cohort": (6, 30, 1), "w_contrib": (10, 150, 5), "w_miss": ["demote", "expel"],
+    "w_personal": [False, True], "w_beta": (0.05, 0.5, 0.05), "w_reserve": [False, True],
+    "w_alpha": (0.05, 0.5, 0.05), "w_cap": (250, 3000, 250), "w_variable": [False, True],
+    "w_floor": (0.5, 0.95, 0.05), "w_staking": [False, True], "w_stake": (0.05, 1.0, 0.05),
+    "w_yld": (0.0, 0.08, 0.005), "w_potadv": [False, True], "w_seedliq": (0, 5000, 250)}
+MISS_LABELS = {"demote": "Move them to the back of the line", "expel": "Remove them after 2 misses"}
+for k, v in DEFAULTS.items():  # re-save each run so sliders hidden behind a switch keep their value
+    st.session_state[k] = st.session_state.get(k, v)
 
 
 def design_of(cfg: dict) -> dict:
-    """Stored config -> sidebar widget values."""
+    """Stored config -> sidebar widget values (features that are off keep their default sliders)."""
     pop, pool = cfg["params"]["population"], cfg["params"]["pool"]
-    d = dict(w_cohort=pop["cohort_size"], w_contrib=int(pool["contribution_weekly"]), w_miss=pool["miss_policy"],
-             w_beta=pool["personal_share_frac"], w_alpha=pool["reserve_frac"], w_cap=int(pool["draw_cap"]),
-             w_potadv=pool["pot_advance"], w_yld=pool["staking_yield_apr"], w_stake=pool["stake_prob"],
-             w_seedliq=int(pool["seed_liquidity"]))
-    return d | dict(w_fund=fund_of(d["w_beta"], d["w_alpha"]))
+    on = "wavebreak" in cfg["structures"]
+    beta, floor, stake = pool["personal_share_frac"], pool["payout_floor"], pool["stake_prob"]
+    return dict(
+        w_cohort=pop["cohort_size"], w_contrib=int(pool["contribution_weekly"]), w_miss=pool["miss_policy"],
+        w_personal=beta > 0, w_beta=beta or DEFAULTS["w_beta"], w_reserve=on,
+        w_alpha=pool["reserve_frac"] if on else DEFAULTS["w_alpha"], w_cap=int(pool["draw_cap"]),
+        w_variable=on and floor < 1, w_floor=floor if floor < 1 else DEFAULTS["w_floor"],
+        w_staking=on and stake > 0, w_stake=stake or DEFAULTS["w_stake"], w_yld=pool["staking_yield_apr"],
+        w_potadv=pool["pot_advance"], w_seedliq=int(pool["seed_liquidity"]))
+
+
+def features_of(d: dict) -> str:
+    f = [n for n, k in [("Personal savings", "w_personal"), ("Shared reserve", "w_reserve")] if d[k]]
+    if d["w_reserve"]:
+        f += [n for n, k in [("Flexible payouts", "w_variable"), ("Staking", "w_staking"),
+                             ("Payout advances", "w_potadv")] if d[k]]
+    return " · ".join(f) or "Classic circle"
 
 
 def pop_of(cfg: dict) -> str:
@@ -257,11 +280,9 @@ def untried_design(tried: list[dict], rng: np.random.Generator, n_candidates: in
         return d
     cands = [draw() for _ in range(n_candidates)]
     if not tried:
-        best = cands[0]
-    else:
-        t = np.array([vec(d) for d in tried])
-        best = max(cands, key=lambda c: np.linalg.norm(t - vec(c), axis=1).min())
-    return best | dict(w_fund=fund_of(best["w_beta"], best["w_alpha"]))
+        return cands[0]
+    t = np.array([vec(d) for d in tried])
+    return max(cands, key=lambda c: np.linalg.norm(t - vec(c), axis=1).min())
 
 
 def apply(values: dict) -> None:
@@ -277,64 +298,92 @@ def randomize() -> None:
     st.session_state.randomized = len(tried)
 
 
-# ------------------------------------------------------------------ sidebar
-with st.sidebar:
-    st.button("🎲 Try an untested design", on_click=randomize, width="stretch",
-              help="Picks random design settings as far as possible from every design anyone has already run "
-                   "for this population, then runs it.")
-    if "randomized" in st.session_state:
-        st.caption(f"Picked the design farthest from {st.session_state.pop('randomized')} already tried.")
-    st.header("Scenario")
-    pop_key = st.selectbox("Worker population", list(POPULATIONS), format_func=lambda k: POPULATIONS[k][0], key="w_pop")
-    st.caption(POPULATIONS[pop_key][1])
-    structures = st.multiselect("Structures to compare", STRUCTURES, format_func=STRUCTURE_LABELS.get, key="w_structs")
-    with st.expander("Cohort", expanded=True):
-        cohort = st.slider("Members per circle", 6, 30, key="w_cohort")
-        contrib = st.slider("Weekly contribution ($)", 10, 150, step=5, key="w_contrib")
-        miss = st.radio("When a member misses payments", ["demote", "expel"], horizontal=True, key="w_miss",
-                        help="demote: moved to the back of the payout order · expel: removed after repeated misses")
-    with st.expander("Emergency fund", expanded=True):
-        fund = st.radio("Type", ["pooled", "personal", "both", "none"], horizontal=True, key="w_fund",
-                        help="pooled: shared reserve any member can borrow from, repaid interest-free (B and C only) · "
-                             "personal: each member's own savings, withdrawable any time (A, B and C)")
-        beta = st.slider("Personal share of each payment", 0.0, 0.5, step=0.05, format="%.2f", key="w_beta") \
-            if fund in ("personal", "both") else 0.0
-        alpha = st.slider("Pooled share of each payment", 0.0, 0.5, step=0.05, format="%.2f", key="w_alpha",
-                          help="Applied after the personal share. Structure A has no pooled reserve.") \
-            if fund in ("pooled", "both") else 0.0
-        draw_cap = st.slider("Max pooled draw per member ($)", 250, 3000, step=250, key="w_cap",
-                             help="Biggest emergency loan a member can have outstanding from the pooled reserve") \
-            if fund in ("pooled", "both") else base.pool.draw_cap
-        pot_adv = st.checkbox("Then advance from the payout pot (B, C)", key="w_potadv",
-                              help="Last tier before payday loans: a member draws an advance on their own upcoming "
-                                   "lump sum (deducted when they're paid), or borrows from the pot if already paid. "
-                                   "Draw order: personal fund → pooled reserve → payout pot → payday loan.")
-    with st.expander("Structure B/C"):
-        yld = st.slider("Staking yield (APR)", 0.0, 0.08, step=0.005, format="%.3f", key="w_yld")
-        stake_p = st.slider("Stake probability", 0.0, 1.0, step=0.05, key="w_stake",
-                            help="Chance a member with no shortfall leaves their payout staked (C only)")
-    with st.expander("Sponsor"):
-        seed_liq = st.number_input("Seed liquidity per circle ($)", 0, 20_000, step=250, key="w_seedliq",
-                                   help="Credit-union backstop available to each circle")
-    with st.expander("Simulation"):
-        weeks = st.select_slider("Horizon (weeks)", [52, 78, 104], key="w_weeks")
-        n_runs = st.slider("Monte Carlo runs (at least)", 10, 500, step=10, key="w_runs",
-                           help="Every run anyone has stored for these exact settings is included, so you may see more.")
+def describe(e: ShockEvent) -> str:
+    """One wave event in plain words."""
+    who = f"{e.share_hit:.0%} of members"
+    return {
+        "job_loss": f"{who} lose their job for {e.duration_weeks} weeks, starting week {e.start_week}",
+        "hours_cut": f"{who} lose {e.magnitude:.0%} of their hours for {e.duration_weeks} weeks, from week {e.start_week}",
+        "expense_spike": f"{who} get a ${e.magnitude:,.0f} surprise bill in week {e.start_week}",
+        "member_exit": f"{who} quit the circle in week {e.start_week}",
+        "reserve_loss": f"the circle loses {e.magnitude:.0%} of its reserve in week {e.start_week}",
+    }.get(e.kind, e.kind)
 
+
+# ------------------------------------------------------------------ sidebar: build your wavebreak
+with st.sidebar:
+    st.header("Build your wavebreak")
+    st.caption("Start from a template, then switch features on and off.")
+    for name, (desc, vals) in TEMPLATES.items():
+        st.button(name, on_click=apply, args=(vals,), width="stretch", help=desc, key=f"tpl_{name}")
+    st.button("🎲 Surprise me: try an untested design", on_click=randomize, width="stretch", key="dice",
+              help="Picks settings as different as possible from every design anyone has already run, then runs it.")
+    if "randomized" in st.session_state:
+        st.caption(f"Picked the design farthest from the {st.session_state.pop('randomized')} already tried.")
+
+    st.subheader("The circle")
+    cohort = st.slider("Members", 6, 30, key="w_cohort")
+    contrib = st.slider("Each member pays per week ($)", 10, 150, step=5, key="w_contrib")
+    miss = st.radio("If someone misses a payment", list(MISS_LABELS), format_func=MISS_LABELS.get, key="w_miss")
+
+    st.subheader("Safety features")
+    personal = st.toggle("Personal emergency savings", key="w_personal",
+                         help="Part of each payment goes into the member's own savings, which they can use any time.")
+    beta = st.slider("Share of each payment saved", 0.05, 0.5, step=0.05, format="%.2f", key="w_beta") \
+        if personal else 0.0
+    reserve = st.toggle("Shared reserve", key="w_reserve",
+                        help="Part of each payment builds a shared fund members can borrow from interest-free "
+                             "in an emergency, repaid over 8 weeks.")
+    if reserve:
+        alpha = st.slider("Share of each payment to the reserve", 0.05, 0.5, step=0.05, format="%.2f", key="w_alpha")
+        draw_cap = st.slider("Most one member can borrow ($)", 250, 3000, step=250, key="w_cap")
+    else:
+        alpha, draw_cap = 0.0, base.pool.draw_cap
+        st.caption("Turn on the shared reserve to unlock flexible payouts, staking and payout advances.")
+    variable = st.toggle("Flexible payouts", key="w_variable", disabled=not reserve,
+                         help="When the reserve runs low, payouts shrink a little; members get the difference back "
+                              "at the end of the cycle.")
+    floor = st.slider("Smallest payout, when the reserve is empty", 0.5, 0.95, step=0.05, format="%.2f",
+                      key="w_floor") if reserve and variable else 1.0
+    staking = st.toggle("Staking", key="w_staking", disabled=not reserve,
+                        help="Members who don't need their payout can leave it in the pool to earn interest. "
+                             "It strengthens the reserve.")
+    if reserve and staking:
+        stake_p = st.slider("Share of members who stake", 0.05, 1.0, step=0.05, format="%.2f", key="w_stake")
+        yld = st.slider("Interest paid on stakes (APR)", 0.0, 0.08, step=0.005, format="%.3f", key="w_yld")
+    else:
+        stake_p, yld = 0.0, base.pool.staking_yield_apr
+    pot_adv = st.toggle("Payout advances", key="w_potadv", disabled=not reserve,
+                        help="If the reserve can't cover an emergency, a member can take an advance on their own "
+                             "upcoming payout.") and reserve
+    seed_liq = st.number_input("Sponsor backstop per circle ($)", 0, 20_000, step=250, key="w_seedliq",
+                               help="Money a credit union puts in to cover the circle if it runs short.")
+    pot = cohort * contrib * base.pool.round_weeks * (1 - beta) * (1 - alpha)
+    st.info(f"Every {base.pool.round_weeks} weeks one member gets **${pot:,.0f}**. "
+            f"Everyone has had a turn after {cohort * base.pool.round_weeks} weeks.")
+
+    with st.expander("Simulation settings"):
+        pop_key = st.selectbox("Who joins", list(POPULATIONS), format_func=lambda k: POPULATIONS[k][0], key="w_pop")
+        st.caption(POPULATIONS[pop_key][1])
+        weeks = st.select_slider("Weeks to simulate", [52, 78, 104], key="w_weeks")
+        n_runs = st.slider("Simulated circles (at least)", 10, 500, step=10, key="w_runs",
+                           help="Each run is one circle living through the wave with different luck. Runs anyone has "
+                                "already stored for these exact settings are included, so you may see more.")
+
+design = "wavebreak" if reserve else "rigid"
 params = dataclasses.replace(
     base, weeks=weeks,
     population=dataclasses.replace(base.population, cohort_size=cohort, **POPULATIONS[pop_key][2]),
     pool=dataclasses.replace(base.pool, contribution_weekly=float(contrib), reserve_frac=float(alpha),
-                             personal_share_frac=float(beta), draw_cap=float(draw_cap), pot_advance=pot_adv,
-                             staking_yield_apr=float(yld), stake_prob=float(stake_p), seed_liquidity=float(seed_liq),
-                             miss_policy=miss))
+                             personal_share_frac=float(beta), draw_cap=float(draw_cap), pot_advance=bool(pot_adv),
+                             payout_floor=float(floor), staking_yield_apr=float(yld), stake_prob=float(stake_p),
+                             seed_liquidity=float(seed_liq), miss_policy=miss))
 
-# ------------------------------------------------------------------ shock builder
-st.subheader("1 · Send a wave")
-left, right = st.columns([3, 2], gap="large")
-with left:
-    preset = st.selectbox("Start from a preset", list(PRESETS), key="preset")
-    preset_df = pd.DataFrame([dataclasses.asdict(e) for e in PRESETS[preset]], columns=SHOCK_COLS)
+# ------------------------------------------------------------------ the wave
+st.subheader("Pick a wave")
+preset = st.radio("Wave", list(PRESETS), key="preset", horizontal=True, label_visibility="collapsed")
+preset_df = pd.DataFrame([dataclasses.asdict(e) for e in PRESETS[preset]], columns=SHOCK_COLS)
+with st.expander("Customize the wave"):
     edited = st.data_editor(
         preset_df, key=f"shocks_{preset}", num_rows="dynamic", width="stretch", hide_index=True,
         column_config={
@@ -345,31 +394,33 @@ with left:
             "magnitude": st.column_config.NumberColumn("Magnitude", min_value=0.0, step=0.05),
             "label": st.column_config.TextColumn("Label"),
         })
-with right:
-    st.markdown("**What “magnitude” means**")
     doc = ShockEvent.__doc__.split("by kind:", 1)[1]
-    st.markdown("\n".join(f"- **{k}** — {v.strip()}" for k, v in re.findall(r"(\w+)\s+—\s+(.+)", doc)))
-    st.caption("Share hit = fraction of members affected. The same members and shocks hit every structure.")
-
+    st.caption("**Magnitude** by kind: " + " · ".join(f"**{k}**: {v.strip()}"
+                                                      for k, v in re.findall(r"(\w+)\s+—\s+(.+)", doc))
+               + ". **Share hit** = fraction of members affected.")
 events = events_from_editor(edited, weeks)
-config_json = json.dumps(dict(params=dataclasses.asdict(params), structures=[s for s in STRUCTURES if s in structures],
+if events:
+    st.markdown("\n".join(f"- {describe(e)[0].upper() + describe(e)[1:]}." for e in events))
+else:
+    st.markdown("- No wave: a normal year, with everyday surprise bills and job losses only.")
+st.caption("Everyday surprise bills and job losses also happen in every run. The same people get hit "
+           "with or without the wavebreak, so the comparison is fair.")
+
+config_json = json.dumps(dict(params=dataclasses.asdict(params), structures=["no_pool", design],
                               shocks=[list(dataclasses.astuple(e)) for e in events]), sort_keys=True)
 db = get_store()
 b1, b2, b3 = st.columns([1, 1, 3], vertical_alignment="center")
-run_clicked = b1.button("Run simulation", type="primary", key="run")
-more_clicked = b2.button(f"Add {n_runs} more runs", key="more",
-                         help="Runs new random seeds for the current results and merges them in.")
+run_clicked = b1.button("▶ Run", type="primary", key="run", width="stretch")
+more_clicked = b2.button(f"+{n_runs} more runs", key="more", width="stretch",
+                         help="Simulates more circles with new luck and merges them in, for steadier numbers.")
 if run_clicked or st.session_state.pop("autorun", False) or "cfg" not in st.session_state:
     st.session_state.cfg = config_json
-elif st.session_state.cfg != config_json:
-    b3.caption("Settings changed — press **Run simulation** to update the results.")
+stale = st.session_state.cfg != config_json
 
 run_cfg = json.loads(st.session_state.cfg)
 run_structs, run_weeks = run_cfg["structures"], run_cfg["params"]["weeks"]
 run_cohort = run_cfg["params"]["population"]["cohort_size"]
-if not run_structs:
-    st.info("Select at least one structure in the sidebar.")
-    st.stop()
+run_design = run_structs[1]
 run_key = store.config_key(st.session_state.cfg)
 stored = db.total_runs(run_key, VERSION)
 target = max(n_runs, stored) + (n_runs if more_clicked else 0)
@@ -378,103 +429,102 @@ run_n = summary.seed.nunique()
 run_events = [ShockEvent(*s) for s in run_cfg["shocks"]]
 summary.attrs.update(cohort_size=run_cohort, weeks=run_weeks)  # economics() reads these
 where = "shared Snowflake store" if db.backend == "snowflake" else "local store (not shared)"
-b3.caption(f"**{run_n} runs** for these settings in the {where}.")
-structs = [s for s in STRUCTURES if s in run_structs]
+b3.caption(("⚠️ You changed settings: press **Run** to update.  \n" if stale else "")
+           + f"{run_n} simulated circles · saved in the {where}.")
+structs = ["no_pool", run_design]
 
-# ------------------------------------------------------------------ tabs
-st.subheader("2 · Does the wavebreak hold?")
+# ------------------------------------------------------------------ results
+st.subheader("Does the wavebreak hold?")
 tab_shock, tab_econ, tab_lead, tab_assump, tab_sens = st.tabs(
-    ["Shock & recovery", "Impact & economics", "Leaderboard", "Assumptions", "Sensitivity"])
+    ["Results", "Business case", "Leaderboard", "Assumptions", "Factor study"])
 
 g = summary.groupby("structure")
 shock_start = min((e.start_week for e in run_events), default=None)
 mttr_med = g.member_mttr_weeks.median()
-pool_mttr_med = g.mttr_weeks.median()
 recovery = {s: shock_start + mttr_med[s] for s in structs} if shock_start is not None else {}
 fees_pm = g.payday_fees.mean() / run_cohort
 
 with tab_shock:
-    st.caption(f"{run_n} Monte Carlo runs per structure · bands show the middle 80% of runs (p10–p90), line is the median · "
-               "grey bands mark shock windows · dotted lines mark each structure's median recovery week.")
-    for s in structs:
-        rec_rate = g.member_recovered.mean()[s]
-        never = 1 - rec_rate
-        st.markdown(f"<span style='color:{COLORS[s]};font-size:1.2em'>●</span> **{STRUCTURE_LABELS[s]}**",
-                    unsafe_allow_html=True)
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Members recover in (median)", "—" if shock_start is None else f"{mttr_med[s]:.0f} wks",
-                  help="Weeks from the first shock until the share of members in payday debt or missing bills is "
-                       "back within 5% of the same run without the shock, for 4 straight weeks. Comparable across "
-                       "all structures.")
-        c1.caption("no shock applied" if shock_start is None else
-                   f"{never:.0%} never recovered" + ("" if s == "no_pool" else
-                   f" · pool health recovers in {pool_mttr_med[s]:.0f} wks"))
-        c2.metric("Survival rate", "n/a" if s == "no_pool" else f"{g.survived.mean()[s]:.0%}",
-                  help="Share of runs with no collapse and frozen (unable to pay a payout or draw) in at most "
-                       "10% of weeks.")
-        base_fee = fees_pm.get("no_pool")
-        c3.metric("Payday fees per member", money(fees_pm[s]),
-                  delta=None if base_fee is None or s == "no_pool" else f"{money(fees_pm[s] - base_fee)} vs status quo",
-                  delta_color="inverse", help=f"Mean payday-loan fees per member over {run_weeks} weeks.")
-        c4.metric("Self-coverage rate", f"{g.self_coverage_rate.mean()[s]:.0%}",
-                  help="Share of expense shocks covered without a payday loan or missed bill.")
+    fee_d, fee_b = fees_pm[run_design], fees_pm["no_pool"]
+    cut = 1 - fee_d / fee_b if fee_b > 0 else 0.0
+    surv = g.survived.mean()[run_design]
+    faster = mttr_med["no_pool"] - mttr_med[run_design] if shock_start is not None else np.nan
+    lines = [f"Members paid **{cut:.0%} {'less' if cut >= 0 else 'more'}** in payday-loan fees "
+             f"({money(abs(fee_b - fee_d))} per member)"]
+    if not np.isnan(faster):
+        lines.append(f"recovered **{abs(faster):.0f} weeks {'sooner' if faster >= 0 else 'later'}**"
+                     if abs(faster) >= 1 else "recovered at about the same pace")
+    verdict = " and ".join(lines) + f". The circle survived **{surv:.0%}** of simulated runs."
+    good = cut > 0.05 and surv >= 0.8
+    (st.success if good else st.warning)(
+        ("🌊 The wavebreak held. " if good else "⚠️ The wavebreak struggled. ") + verdict
+        + ("" if surv >= 0.8 else " Try a bigger shared reserve, a sponsor backstop, or flexible payouts."))
 
-    pool_structs = [s for s in structs if s != "no_pool"]
-    charts = [("health", "Pool health index (0–1)", structs, ".0%"),
-              ("members_in_payday_debt", "Members in payday debt", structs, None),
-              ("reserve", "Pool reserve ($)", [s for s in pool_structs if s != "rigid"], "$,.0f"),
-              ("active_members", "Active members", pool_structs, None)]
-    for row in (charts[:2], charts[2:]):
-        cols = st.columns(2)
-        for col, (c, title, ss, fmt) in zip(cols, row):
-            with col:
-                if ss:
-                    st.plotly_chart(fan_chart(long, c, title, ss, run_events, run_weeks, recovery, fmt),
-                                    width="stretch")
-    st.plotly_chart(replay_chart(long, structs, run_events, run_weeks), width="stretch")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Payday fees per member", money(fee_d), delta=f"{money(fee_d - fee_b)} vs payday only",
+              delta_color="inverse", help=f"Average payday-loan fees per member over {run_weeks} weeks. "
+                                          f"Payday only: {money(fee_b)}.")
+    c2.metric("Back on their feet in", "—" if shock_start is None else f"{mttr_med[run_design]:.0f} wks",
+              delta=None if np.isnan(faster) else f"{-faster:+.0f} wks vs payday only", delta_color="inverse",
+              help="Median weeks from the wave until members' payday debt and missed bills are back to normal.")
+    c3.metric("Circle survival", f"{surv:.0%}",
+              help="Share of runs where the circle never collapsed and could pay out on time in 90%+ of weeks.")
+    cov_d, cov_b = g.self_coverage_rate.mean()[run_design], g.self_coverage_rate.mean()["no_pool"]
+    c4.metric("Emergencies covered without payday", f"{cov_d:.0%}", delta=f"{(cov_d - cov_b) * 100:+.0f} pts",
+              help="Share of surprise expenses members covered without a payday loan or a missed bill.")
+
+    st.caption(f"Based on {run_n} simulated circles. Lines show the typical (median) run; shaded bands show the "
+               "middle 80% of runs. Grey areas mark the wave; dotted lines mark when members are back on their feet.")
+    left, right = st.columns(2)
+    with left:
+        st.plotly_chart(fan_chart(long, "members_in_payday_debt", "Members stuck in payday debt", structs,
+                                  run_events, run_weeks, recovery), width="stretch")
+    with right:
+        st.plotly_chart(fan_chart(long, "health", "Financial health (1 = fine, 0 = in crisis)", structs,
+                                  run_events, run_weeks, recovery, ".0%"), width="stretch")
+    with st.expander("More charts: reserve, membership, week-by-week replay"):
+        left, right = st.columns(2)
+        with left:
+            if run_design == "wavebreak":
+                st.plotly_chart(fan_chart(long, "reserve", "Shared reserve ($)", [run_design], run_events,
+                                          run_weeks, recovery, "$,.0f"), width="stretch")
+            else:
+                st.info("No shared reserve in this design.")
+        with right:
+            st.plotly_chart(fan_chart(long, "active_members", "Members still in the circle", [run_design],
+                                      run_events, run_weeks, recovery), width="stretch")
+        st.plotly_chart(replay_chart(long, structs, run_events, run_weeks), width="stretch")
 
 with tab_econ:
     st.markdown("#### What this looks like at scale")
     members = st.select_slider("Members enrolled", MEMBER_STEPS, value=10_000, format_func=lambda v: f"{v:,}")
-    econ = metrics.economics(summary, params.econ, members)
-    choices = [s for s in structs if s != "no_pool" and s in econ.index]
-    if not choices:
-        st.info("Select at least one savings-circle structure to compare against the status quo.")
-    else:
-        pick = st.radio("Structure", choices, index=len(choices) - 1, format_func=STRUCTURE_LABELS.get, horizontal=True)
-        e = econ.loc[pick]
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Payday fees avoided / yr", money(e.payday_fees_avoided))
-        k1.caption("Status-quo payday fees per member minus this structure's, × members.")
-        k2.metric("Sponsor capital at risk (P95)", money(e.sponsor_capital_at_risk))
-        k2.caption("95th-percentile peak seed liquidity drawn per circle × number of circles.")
-        k3.metric("Float revenue / yr", money(e.float_revenue))
-        k3.caption(f"Average pooled balance × {params.econ.tbill_yield:.0%} T-bill yield.")
-        k4.metric("Net / yr", money(e.net))
-        k4.caption(f"Float + fees (\\${params.econ.pepm_fee:.0f} PEPM) − opex (\\${params.econ.opex_per_member_month:.0f}/member/mo).")
-
-        cols = ["payday_fees_avoided", "float_revenue", "net", "sponsor_capital_at_risk"]
-        nice = {"payday_fees_avoided": "Fees avoided", "float_revenue": "Float revenue", "net": "Net",
-                "sponsor_capital_at_risk": "Capital at risk (P95)"}
-        fig = go.Figure()
-        for s in choices:
-            fig.add_trace(go.Bar(x=[nice[c] for c in cols], y=[econ.loc[s, c] for c in cols], name=STRUCTURE_LABELS[s],
-                                 marker_color=COLORS[s], marker_line=dict(color="#ffffff", width=2),
-                                 hovertemplate="%{x}: $%{y:,.0f}<extra>" + STRUCTURE_LABELS[s] + "</extra>"))
-        fig.update_layout(barmode="group", template="plotly_white", height=380, margin=dict(l=10, r=10, t=40, b=10),
-                          title=dict(text=f"Annual economics at {members:,} members", font_size=15),
-                          yaxis_tickformat="$,.2s", legend=dict(orientation="h", y=-0.15))
-        st.plotly_chart(fig, width="stretch")
-        with st.expander("Full table"):
-            st.dataframe(econ.rename(index=STRUCTURE_LABELS).style.format("${:,.0f}"), width="stretch")
+    e = metrics.economics(summary, params.econ, members).loc[run_design]
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Payday fees avoided / yr", money(e.payday_fees_avoided))
+    k1.caption("Money that stays in members' pockets instead of going to payday lenders.")
+    k2.metric("Sponsor capital at risk (P95)", money(e.sponsor_capital_at_risk))
+    k2.caption("Backstop money drawn in a bad (95th-percentile) year, across all circles.")
+    k3.metric("Float revenue / yr", money(e.float_revenue))
+    k3.caption(f"Average pooled balance × {params.econ.tbill_yield:.0%} T-bill yield.")
+    k4.metric("Net / yr", money(e.net))
+    k4.caption(f"Float + fees (\\${params.econ.pepm_fee:.0f} per employee per month) − operating cost "
+               f"(\\${params.econ.opex_per_member_month:.0f}/member/month).")
+    nice = {"payday_fees_avoided": "Fees avoided", "float_revenue": "Float revenue", "net": "Net",
+            "sponsor_capital_at_risk": "Capital at risk (P95)"}
+    fig = go.Figure(go.Bar(x=list(nice.values()), y=[e[c] for c in nice], marker_color=TONES[run_design],
+                           hovertemplate="%{x}: $%{y:,.0f}<extra></extra>"))
+    fig.update_layout(template="plotly_white", height=360, margin=dict(l=10, r=10, t=40, b=10),
+                      title=dict(text=f"Annual economics at {members:,} members", font_size=15),
+                      yaxis_tickformat="$,.2s")
+    st.plotly_chart(fig, width="stretch")
 
 LEAD_METRICS = {  # column: (label, higher_is_better)
-    "fees_avoided": ("Payday fees avoided vs status quo", True), "survival": ("Pool survival rate", True),
-    "recover_wks": ("Weeks for members to recover (median)", False), "self_cover": ("Shocks covered without payday", True)}
+    "fees_avoided": ("Payday fees avoided", True), "survival": ("Circle survival", True),
+    "recover_wks": ("Weeks to get back on their feet", False), "self_cover": ("Emergencies covered", True)}
 
 
 def leaderboard(configs: dict, runs: pd.DataFrame) -> pd.DataFrame:
-    """One row per stored design × structure (no status quo), scored against that design's own status-quo runs."""
+    """One row per stored design, scored against the payday-only runs on the same seeds."""
     rows = []
     for key, d in runs.groupby("config_key"):
         cfg, g = configs[key], d.groupby("structure")
@@ -485,18 +535,16 @@ def leaderboard(configs: dict, runs: pd.DataFrame) -> pd.DataFrame:
                 continue
             rows.append(dict(
                 key=key, population=pop_of(cfg), shock=preset_of(cfg) or f"Custom ({len(cfg['shocks'])} events)",
-                weeks=cfg["params"]["weeks"], structure=STRUCTURE_LABELS[s], runs=len(x),
+                features=features_of(dz), runs=len(x),
                 fees_avoided=1 - x.payday_fees.mean() / base_fee if base_fee > 0 else np.nan,
                 survival=x.survived.mean(), recover_wks=x.member_mttr_weeks.median(),
-                self_cover=x.self_coverage_rate.mean(),
-                members=dz["w_cohort"], contribution=dz["w_contrib"], personal=dz["w_beta"], pooled=dz["w_alpha"],
-                draw_cap=dz["w_cap"], pot_advance=dz["w_potadv"], stake_prob=dz["w_stake"], seed=dz["w_seedliq"],
-                misses=dz["w_miss"]))
+                self_cover=x.self_coverage_rate.mean(), members=dz["w_cohort"], contribution=dz["w_contrib"],
+                backstop=dz["w_seedliq"], weeks=cfg["params"]["weeks"]))
     return pd.DataFrame(rows)
 
 
 def load_design(cfg: dict) -> None:
-    v = design_of(cfg) | dict(w_pop=pop_of(cfg), w_weeks=cfg["params"]["weeks"], w_structs=cfg["structures"])
+    v = design_of(cfg) | dict(w_pop=pop_of(cfg), w_weeks=cfg["params"]["weeks"])
     if preset_of(cfg):
         v["preset"] = preset_of(cfg)
     apply(v)
@@ -505,16 +553,16 @@ def load_design(cfg: dict) -> None:
 with tab_lead:
     configs, runs = everything()
     if runs.empty:
-        st.info("No stored results yet. Run a simulation or press 🎲 to start the leaderboard.")
+        st.info("No stored results yet. Press **Run** or 🎲 to start the leaderboard.")
     else:
         lb = leaderboard(configs, runs)
         n_total = len(runs[["config_key", "seed"]].drop_duplicates())
-        st.markdown(f"**Best designs found so far.** {len(configs)} designs, {n_total:,} runs from everyone who "
-                    "has used this lab. Each design is scored against the status quo run on the same seeds.")
+        st.markdown(f"**Best wavebreaks found so far:** {len(configs)} designs and {n_total:,} simulated circles "
+                    "from everyone who has used Wave Lab. Each is scored against payday loans alone, with the same luck.")
         c1, c2, c3 = st.columns(3)
         pops = [p for p in POPULATIONS if p in set(lb.population)] or sorted(set(lb.population))
-        f_pop = c1.selectbox("Population", pops, format_func=lambda k: POPULATIONS.get(k, (k,))[0], key="lb_pop")
-        f_shock = c2.selectbox("Shock", sorted(set(lb.shock[lb.population == f_pop])), key="lb_shock")
+        f_pop = c1.selectbox("Who joins", pops, format_func=lambda k: POPULATIONS.get(k, (k,))[0], key="lb_pop")
+        f_shock = c2.selectbox("Wave", sorted(set(lb.shock[lb.population == f_pop])), key="lb_shock")
         rank_by = c3.selectbox("Rank by", list(LEAD_METRICS), format_func=lambda k: LEAD_METRICS[k][0], key="lb_rank")
         view = (lb[(lb.population == f_pop) & (lb.shock == f_shock)]
                 .sort_values(rank_by, ascending=not LEAD_METRICS[rank_by][1], na_position="last")
@@ -523,23 +571,23 @@ with tab_lead:
             view.drop(columns=["key", "population", "shock"]), hide_index=True, width="stretch",
             on_select="rerun", selection_mode="single-row", key="lb_table",
             column_config={
+                "features": st.column_config.TextColumn("Features", width="large"),
+                "runs": st.column_config.NumberColumn("Runs"),
                 "fees_avoided": st.column_config.NumberColumn("Fees avoided", format="percent"),
                 "survival": st.column_config.NumberColumn("Survival", format="percent"),
                 "recover_wks": st.column_config.NumberColumn("Recover (wks)", format="%.0f"),
-                "self_cover": st.column_config.NumberColumn("Self-covered", format="percent"),
-                "personal": st.column_config.NumberColumn("Personal %", format="percent"),
-                "pooled": st.column_config.NumberColumn("Pooled %", format="percent"),
+                "self_cover": st.column_config.NumberColumn("Covered", format="percent"),
+                "members": st.column_config.NumberColumn("Members"),
                 "contribution": st.column_config.NumberColumn("$/wk", format="$%d"),
-                "draw_cap": st.column_config.NumberColumn("Draw cap", format="$%d"),
-                "seed": st.column_config.NumberColumn("Seed $", format="$%d"),
-                "stake_prob": st.column_config.NumberColumn("Stake prob", format="percent")})
+                "backstop": st.column_config.NumberColumn("Backstop", format="$%d"),
+                "weeks": st.column_config.NumberColumn("Weeks")})
         sel = pick.selection.rows
         if sel:
             row = view.iloc[sel[0]]
-            st.button(f"Load this design ({row.structure}) into the lab", on_click=load_design,
-                      args=(configs[row.key],), type="primary", key="lb_load")
+            st.button("Load this wavebreak into the builder", on_click=load_design, args=(configs[row.key],),
+                      type="primary", key="lb_load")
         else:
-            st.caption("Select a row to load that design into the sidebar and rerun it.")
+            st.caption("Select a row to load that design into the builder and rerun it.")
 
 with tab_assump:
     st.markdown("Every parameter in use, with the source note from `rosca/params.py`. "
@@ -572,6 +620,8 @@ with tab_sens:
         raw, eff = pd.read_parquet(res / "sensitivity.parquet"), pd.read_parquet(res / "sensitivity_effects.parquet")
         n_samp = raw["sample"].nunique()
         horizon = int(raw["weeks"].iloc[0]) if "weeks" in raw else 52
+        st.markdown("_This study ran before the wavebreak builder, on the three original designs: "
+                    "Classic (A), Flexible (B) and Staking (C)._")
         st.markdown(f"**What drives shock resistance and recovery?** {n_samp} randomly sampled scenarios "
                     "(Latin hypercube over every factor below, timing-mismatch population, plant-layoff shock), each "
                     f"run for {horizon} weeks on the same seeds for every structure, with and without the shock.")

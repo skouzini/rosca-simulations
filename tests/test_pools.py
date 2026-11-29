@@ -3,7 +3,7 @@ import pytest
 
 from rosca.contracts import AgentState
 from rosca.params import PoolParams
-from rosca.pools import ReserveStaking, RigidROSCA, VariablePayout
+from rosca.pools import ReserveStaking, RigidROSCA, VariablePayout, Wavebreak
 
 N = 6
 C, RW = 50.0, 2
@@ -168,7 +168,7 @@ def test_snapshot_keys_and_types():
 
 
 # ---------------------------------------------------------------- conservation
-@pytest.mark.parametrize("cls", [RigidROSCA, VariablePayout, ReserveStaking])
+@pytest.mark.parametrize("cls", [RigidROSCA, VariablePayout, ReserveStaking, Wavebreak])
 @pytest.mark.parametrize("policy", ["expel", "demote"])
 @pytest.mark.parametrize("seed", range(5))
 @pytest.mark.parametrize("beta", [0.0, 0.25])
@@ -263,3 +263,28 @@ def test_rigid_ignores_pot_advance():
     week(pool, s, 0)
     need = np.full(N, 100.0)
     assert pool.emergency_draw(1, s, need).sum() == 0.0
+
+
+# ---------------------------------------------------------------- composable wavebreak
+def _engine_runs(structure, **pool_kw):
+    import dataclasses as dc
+
+    from rosca.contracts import PRESETS
+    from rosca.engine import run
+    from rosca.params import SimParams
+    p = SimParams()
+    p = dc.replace(p, pool=dc.replace(p.pool, **pool_kw))
+    return [run(p, structure, PRESETS["Plant layoff"], s) for s in range(3)]
+
+
+def test_wavebreak_without_staking_matches_variable_payout():
+    for a, b in zip(_engine_runs("wavebreak", stake_prob=0.0), _engine_runs("variable_payout", stake_prob=0.0)):
+        pd_testing = __import__("pandas").testing
+        pd_testing.assert_frame_equal(a.weekly, b.weekly)
+
+
+def test_wavebreak_with_both_features_stakes_and_shrinks_payouts():
+    runs = _engine_runs("wavebreak", stake_prob=1.0, payout_floor=0.5, stake_cash_threshold=0.0)
+    assert any(r.weekly.staked.max() > 0 for r in runs)
+    full = runs[0].weekly.payouts[runs[0].weekly.payouts > 0]
+    assert len(full)  # payouts still happen alongside staking

@@ -499,11 +499,25 @@ class ReserveStaking(_ReservePool):
         self.stake[idx] = 0.0
         return out
 
+class Wavebreak(VariablePayout, ReserveStaking):
+    """Composable design: the B/C reserve + draws, with variable payout on when payout_floor < 1 and
+    staking on when stake_prob > 0. payout_floor = 1 and stake_prob = 0 gives a plain reserve pool.
+    A payout is first shrunk by reserve health (shortfall recorded as owed, repaid at cycle end as in B),
+    then the recipient may stake what they received (as in C). Staked cash sits in the reserve, so it
+    also raises reserve health and therefore payouts."""
+    name = "wavebreak"
+
+    def _after_payout(self, i, cash, total, full, state):
+        cash = VariablePayout._after_payout(self, i, cash, total, full, state)
+        return ReserveStaking._after_payout(self, i, cash, total, full, state)
+
+
 POOLS: dict[str, type[Pool]] = {
     "no_pool": NoPool,
     "rigid": RigidROSCA,
     "variable_payout": VariablePayout,
     "reserve_staking": ReserveStaking,
+    "wavebreak": Wavebreak,
 }
 
 
