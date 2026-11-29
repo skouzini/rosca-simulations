@@ -601,7 +601,8 @@ with tab_lead:
             c1, c2, c3 = st.columns(3)
             pops = [p for p in POPULATIONS if p in set(lb.population)] or sorted(set(lb.population))
             f_pop = c1.selectbox("Who joins", pops, format_func=lambda k: POPULATIONS.get(k, (k,))[0], key="lb_pop")
-            f_shock = c2.selectbox("Wave", sorted(set(lb.shock[lb.population == f_pop])), key="lb_shock")
+            waves = set(lb.shock[lb.population == f_pop])  # standard waves first, so the default isn't a one-off run
+            f_shock = c2.selectbox("Wave", [w for w in WAVES if w in waves] + sorted(waves - set(WAVES)), key="lb_shock")
             rank_by = c3.selectbox("Rank by", list(LEAD_METRICS), format_func=lambda k: LEAD_METRICS[k][0],
                                    key="lb_rank")
             view = (lb[(lb.population == f_pop) & (lb.shock == f_shock)]
