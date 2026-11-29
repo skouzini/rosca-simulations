@@ -46,36 +46,13 @@ def get_store() -> store.Store:
     return db
 
 
-def params_from(d: dict) -> SimParams:
-    return SimParams(weeks=d["weeks"], **{k: getattr(params_mod, type(getattr(SimParams(), k)).__name__)(**v)
-                                          for k, v in d.items() if k != "weeks"})
-
-
-def run_batch(p: SimParams, structures: list, events: list, n_runs: int, seed: int):
-    """Seeds [seed, seed + n_runs). Returns (long weekly df, summary df)."""
-    n = p.population.cohort_size
-    results = engine.run_many(p, structures, events, n_runs, seed)
-    frames = []
-    for r in results:
-        w = r.weekly[["week", "members_in_payday_debt", "reserve", "active_members"]].copy()
-        w["health"] = metrics.health_index(r.weekly, p.pool, n).to_numpy().astype("float32")
-        w["structure"], w["seed"] = r.structure, r.seed
-        frames.append(w)
-    calm = engine.run_many(p, structures, [], n_runs, seed) if events else None
-    return pd.concat(frames, ignore_index=True), metrics.summarize_many(results, p.pool, n, calm)
-
-
 @st.cache_data(show_spinner="Running Monte Carlo…", max_entries=20)
 def simulate(config_json: str, n_runs: int):
     """Load every stored run for this config, running and saving only the seeds still missing."""
-    d, key, db = json.loads(config_json), store.config_key(config_json), get_store()
-    have = db.total_runs(key, VERSION)
-    if have < n_runs:
-        events = [ShockEvent(*s) for s in d["shocks"]]
-        long, summ = run_batch(params_from(d["params"]), d["structures"], events, n_runs - have, have)
-        db.add(key, VERSION, config_json, have, n_runs - have, summ, long)
+    db = get_store()
+    if store.ensure_runs(db, config_json, n_runs):
         everything.clear()
-    return db.load(key, VERSION)
+    return db.load(store.config_key(config_json), VERSION)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -370,14 +347,7 @@ with st.sidebar:
                            help="Each run is one circle living through the wave with different luck. Runs anyone has "
                                 "already stored for these exact settings are included, so you may see more.")
 
-design = "wavebreak" if reserve else "rigid"
-params = dataclasses.replace(
-    base, weeks=weeks,
-    population=dataclasses.replace(base.population, cohort_size=cohort, **POPULATIONS[pop_key][2]),
-    pool=dataclasses.replace(base.pool, contribution_weekly=float(contrib), reserve_frac=float(alpha),
-                             personal_share_frac=float(beta), draw_cap=float(draw_cap), pot_advance=bool(pot_adv),
-                             payout_floor=float(floor), staking_yield_apr=float(yld), stake_prob=float(stake_p),
-                             seed_liquidity=float(seed_liq), miss_policy=miss))
+
 
 # ------------------------------------------------------------------ the wave
 st.subheader("Pick a wave")
@@ -406,8 +376,8 @@ else:
 st.caption("Everyday surprise bills and job losses also happen in every run. The same people get hit "
            "with or without the wavebreak, so the comparison is fair.")
 
-config_json = json.dumps(dict(params=dataclasses.asdict(params), structures=["no_pool", design],
-                              shocks=[list(dataclasses.astuple(e)) for e in events]), sort_keys=True)
+config_json = store.config_json({k: st.session_state[k] for k in DEFAULTS if k.startswith("w_")}, events)
+params = store.params_from(json.loads(config_json)["params"])
 db = get_store()
 b1, b2, b3 = st.columns([1, 1, 3], vertical_alignment="center")
 run_clicked = b1.button("▶ Run", type="primary", key="run", width="stretch")

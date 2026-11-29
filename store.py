@@ -13,13 +13,71 @@ import os
 import sqlite3
 from pathlib import Path
 
+import dataclasses
 import pandas as pd
+
+from rosca import engine, metrics, params as params_mod
+from rosca.contracts import ShockEvent
+from rosca.params import POPULATIONS, SimParams
 
 ROOT = Path(__file__).resolve().parent
 LOCAL_DB = Path(os.environ.get("ROSCA_CACHE_DB", ROOT / "results" / "cache.sqlite"))
 TABLE = "SIM_BATCHES"
 DDL = (f"CREATE TABLE IF NOT EXISTS {TABLE} (config_key VARCHAR, model_version VARCHAR, config VARCHAR, "
        "seed_start INTEGER, n_runs INTEGER, summary BINARY, weekly BINARY)")
+
+
+def config_json(v: dict, events: list) -> str:
+    """Builder values (the app's w_* widget keys) + wave events -> the canonical config the store keys on.
+    Settings of switched-off features are normalised so they never split one design into several keys."""
+    base = SimParams()
+    on = v["w_reserve"]
+    staking = on and v["w_staking"]
+    pool = dataclasses.replace(
+        base.pool, contribution_weekly=float(v["w_contrib"]), miss_policy=v["w_miss"],
+        personal_share_frac=float(v["w_beta"]) if v["w_personal"] else 0.0,
+        reserve_frac=float(v["w_alpha"]) if on else 0.0,
+        draw_cap=float(v["w_cap"]) if on else base.pool.draw_cap,
+        payout_floor=float(v["w_floor"]) if on and v["w_variable"] else 1.0,
+        stake_prob=float(v["w_stake"]) if staking else 0.0,
+        staking_yield_apr=float(v["w_yld"]) if staking else base.pool.staking_yield_apr,
+        pot_advance=bool(v["w_potadv"] and on), seed_liquidity=float(v["w_seedliq"]))
+    p = dataclasses.replace(base, weeks=int(v["w_weeks"]), pool=pool, population=dataclasses.replace(
+        base.population, cohort_size=int(v["w_cohort"]), **POPULATIONS[v["w_pop"]][2]))
+    return json.dumps(dict(params=dataclasses.asdict(p), structures=["no_pool", "wavebreak" if on else "rigid"],
+                           shocks=[list(dataclasses.astuple(e)) for e in events]), sort_keys=True)
+
+
+def params_from(d: dict) -> SimParams:
+    return SimParams(weeks=d["weeks"], **{k: getattr(params_mod, type(getattr(SimParams(), k)).__name__)(**v)
+                                          for k, v in d.items() if k != "weeks"})
+
+
+def run_batch(p: SimParams, structures: list, events: list, n_runs: int, seed: int):
+    """Seeds [seed, seed + n_runs). Returns (long weekly df, summary df)."""
+    n = p.population.cohort_size
+    results = engine.run_many(p, structures, events, n_runs, seed)
+    frames = []
+    for r in results:
+        w = r.weekly[["week", "members_in_payday_debt", "reserve", "active_members"]].copy()
+        w["health"] = metrics.health_index(r.weekly, p.pool, n).to_numpy().astype("float32")
+        w["structure"], w["seed"] = r.structure, r.seed
+        frames.append(w)
+    calm = engine.run_many(p, structures, [], n_runs, seed) if events else None
+    return pd.concat(frames, ignore_index=True), metrics.summarize_many(results, p.pool, n, calm)
+
+
+def ensure_runs(db: "Store", cfg: str, n_runs: int) -> bool:
+    """Run and store whatever seeds this config is missing up to n_runs. True if anything ran."""
+    key, version = config_key(cfg), model_version()
+    have = db.total_runs(key, version)
+    if have >= n_runs:
+        return False
+    d = json.loads(cfg)
+    long, summ = run_batch(params_from(d["params"]), d["structures"], [ShockEvent(*s) for s in d["shocks"]],
+                           n_runs - have, have)
+    db.add(key, version, cfg, have, n_runs - have, summ, long)
+    return True
 
 
 def model_version() -> str:
