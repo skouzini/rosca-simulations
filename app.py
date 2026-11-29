@@ -60,11 +60,15 @@ def everything():
     return get_store().everything(VERSION)
 
 
+SMOOTH_WEEKS = 4  # two biweekly pay cycles: cancels the borrow-before-payday, repay-on-payday rhythm
+
+
 def bands(long: pd.DataFrame, col: str) -> pd.DataFrame:
-    """p10 / median / p90 per structure × week."""
-    q = long.groupby(["structure", "week"])[col].quantile([0.1, 0.5, 0.9]).unstack()
-    q.columns = ["p10", "p50", "p90"]
-    return q.reset_index()
+    """Per structure × week: average and p10/p90 across runs of each run's trailing 4-week average."""
+    x = long.sort_values("week").groupby(["structure", "seed"])[col].transform(
+        lambda v: v.rolling(SMOOTH_WEEKS, min_periods=1).mean())
+    g = long.assign(x=x).groupby(["structure", "week"]).x
+    return pd.DataFrame({"p10": g.quantile(0.1), "avg": g.mean(), "p90": g.quantile(0.9)}).reset_index()
 
 
 def shade_shocks(fig, events, weeks):
@@ -86,10 +90,10 @@ def fan_chart(long, col, title, structures, events, weeks, recovery, yfmt=None):
         fig.add_trace(go.Scatter(x=np.r_[d.week, d.week[::-1]], y=np.r_[d.p90, d.p10[::-1]], fill="toself",
                                  fillcolor=rgba(c, 0.15), line=dict(width=0), hoverinfo="skip",
                                  legendgroup=s, showlegend=False))
-        fig.add_trace(go.Scatter(x=d.week, y=d.p50, name=NAMES[s], legendgroup=s,
+        fig.add_trace(go.Scatter(x=d.week, y=d.avg, name=NAMES[s], legendgroup=s,
                                  line=dict(color=c, width=2),
                                  customdata=np.c_[d.p10, d.p90],
-                                 hovertemplate="%{y:.2f} (p10 %{customdata[0]:.2f} – p90 %{customdata[1]:.2f})"))
+                                 hovertemplate="avg %{y:.2f} (middle 80%: %{customdata[0]:.2f}–%{customdata[1]:.2f})"))
         if s in recovery:
             fig.add_vline(x=recovery[s], line=dict(color=c, width=1.5, dash="dot"))
     shade_shocks(fig, events, weeks)
@@ -108,14 +112,14 @@ def replay_chart(long, structures, events, weeks):
     step = max(1, weeks // 52)  # keep ≤ ~52 frames
 
     def traces(k):
-        return [go.Scatter(x=paths[s].week[: k + 1], y=paths[s].p50[: k + 1], name=NAMES[s],
+        return [go.Scatter(x=paths[s].week[: k + 1], y=paths[s].avg[: k + 1], name=NAMES[s],
                            line=dict(color=TONES[s], width=2.5)) for s in structures]
 
     ks = list(range(0, weeks, step)) + ([weeks - 1] if (weeks - 1) % step else [])
     fig = go.Figure(data=traces(weeks - 1), frames=[go.Frame(data=traces(k), name=str(k)) for k in ks])
     shade_shocks(fig, events, weeks)
     fig.update_layout(
-        title=dict(text="Replay: typical financial health, week by week", font_size=15), height=380,
+        title=dict(text="Replay: average financial health, week by week", font_size=15), height=380,
         template="plotly_white", margin=dict(l=10, r=10, t=50, b=10),
         xaxis=dict(range=[0, weeks - 1], title="Week"), yaxis=dict(range=[0, 1.02], title="Health (0–1)"),
         legend=dict(orientation="h", y=1.12, font_size=11),
@@ -435,7 +439,7 @@ with tab_shock:
               delta_color="inverse", help=f"Average payday-loan fees per member over {run_weeks} weeks. "
                                           f"Payday only: {money(fee_b)}.")
     c2.metric("Back on their feet in", "—" if shock_start is None else f"{mttr_med[run_design]:.0f} wks",
-              delta=None if np.isnan(faster) else f"{-faster:+.0f} wks vs payday only", delta_color="inverse",
+              delta=None if np.isnan(faster) else f"{int(round(-faster)):+d} wks vs payday only", delta_color="inverse",
               help="Median weeks from the wave until members' payday debt and missed bills are back to normal.")
     c3.metric("Circle survival", f"{surv:.0%}",
               help="Share of runs where the circle never collapsed and could pay out on time in 90%+ of weeks.")
@@ -443,8 +447,9 @@ with tab_shock:
     c4.metric("Emergencies covered without payday", f"{cov_d:.0%}", delta=f"{(cov_d - cov_b) * 100:+.0f} pts",
               help="Share of surprise expenses members covered without a payday loan or a missed bill.")
 
-    st.caption(f"Based on {run_n} simulated circles. Lines show the typical (median) run; shaded bands show the "
-               "middle 80% of runs. Grey areas mark the wave; dotted lines mark when members are back on their feet.")
+    st.caption(f"Based on {run_n} simulated circles, each smoothed to a 4-week average so the every-other-week "
+               "payday rhythm doesn't hide the trend. Lines show the average circle; shaded bands show the middle 80% "
+               "of circles. Grey areas mark the wave; dotted lines mark when members are back on their feet.")
     left, right = st.columns(2)
     with left:
         st.plotly_chart(fan_chart(long, "members_in_payday_debt", "Members stuck in payday debt", structs,
