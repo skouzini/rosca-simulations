@@ -67,7 +67,8 @@ class Store:
     def open(cls) -> "Store":
         import streamlit as st
         try:
-            wanted = "snowflake" in st.secrets.get("connections", {})
+            # an explicit ROSCA_CACHE_DB (tests set one) always means local, even with Snowflake secrets present
+            wanted = "ROSCA_CACHE_DB" not in os.environ and "snowflake" in st.secrets.get("connections", {})
         except Exception:  # no secrets file: local mode
             wanted = False
         if wanted:

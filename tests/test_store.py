@@ -33,3 +33,8 @@ def test_pem_to_der_round_trip():
                             serialization.NoEncryption()).decode()
     der = pem_to_der(pem)
     assert serialization.load_der_private_key(der, None).private_numbers() == key.private_numbers()
+
+
+def test_tests_never_use_snowflake():
+    import store
+    assert store.Store.open().backend == "local"
