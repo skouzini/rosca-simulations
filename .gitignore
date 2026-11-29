@@ -6,3 +6,5 @@ __pycache__/
 .claude/worktrees/
 results/cache.sqlite
 .streamlit/secrets.toml
+rsa_key*
+*.p8
